@@ -1,0 +1,36 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Build RoomPulse unsigned IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build unsigned iOS app
+        script: |
+          xcodebuild \
+            -project RoomPulse.xcodeproj \
+            -scheme RoomPulse \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+      - name: Package unsigned IPA
+        script: |
+          mkdir -p build/Payload
+          cp -R build/Build/Products/Release-iphoneos/RoomPulse.app build/Payload/
+          cd build
+          zip -r RoomPulse-unsigned.ipa Payload
+          ls -lh RoomPulse-unsigned.ipa
+    artifacts:
+      - build/RoomPulse-unsigned.ipa
