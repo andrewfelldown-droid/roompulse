@@ -12,6 +12,9 @@ workflows:
       - name: Generate Xcode project
         script: |
           xcodegen generate
+      - name: Verify Info.plist privacy keys
+        script: |
+          grep -q NSMotionUsageDescription RoomPulse/Info.plist && grep -q NSCameraUsageDescription RoomPulse/Info.plist
       - name: Build unsigned iOS app
         script: |
           xcodebuild \

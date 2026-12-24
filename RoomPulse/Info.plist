@@ -40,6 +40,8 @@
 	<string>RoomPulse uses the camera to show your room in AR and to place LiDAR scans and through-wall markers.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>RoomPulse passively scans nearby Bluetooth devices to estimate where phones and other devices are.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>RoomPulse uses Bluetooth to broadcast a friend beacon and to scan nearby devices.</string>
 	<key>NSNearbyInteractionUsageDescription</key>
 	<string>RoomPulse uses Ultra Wideband to precisely locate another iPhone running RoomPulse.</string>
 	<key>NSLocalNetworkUsageDescription</key>
