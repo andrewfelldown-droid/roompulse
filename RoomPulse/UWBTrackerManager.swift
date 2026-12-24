@@ -196,7 +196,9 @@ final class UWBTrackerManager: NSObject, ObservableObject {
                                 relativeDirection: l.direction,
                                 rssi: nil,
                                 lastSeen: l.lastUpdate,
-                                isApple: true)
+                                isApple: true,
+                                isPhoneDevice: true,
+                                isMapped: l.worldPosition != nil)
         }
     }
 }

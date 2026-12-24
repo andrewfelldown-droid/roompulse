@@ -469,9 +469,9 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
             marker.position = item.position
             marker.isEnabled = true
-            let scale: Float = item.highlighted ? 1.55 : 1.0
+            let scale: Float = item.highlighted ? 1.15 : 1.0
             marker.scale = SIMD3<Float>(repeating: scale)
-            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted)
+            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice)
         }
         for (id, marker) in bleMarkers where !seen.contains(id) {
             marker.removeFromParent()
@@ -480,23 +480,26 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func makeBLEMarker() -> ModelEntity {
-        let core = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.045),
+        let core = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.04),
                                materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 1))])
         core.name = "rp-ble"
-        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.08),
+        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.07),
                                materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 0.28))])
         halo.name = "rp-ble"
         core.addChild(halo)
         return core
     }
 
-    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool) {
+    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool, isPhone: Bool) {
         let color: UIColor
-        switch kind {
-        case .uwb: color = UIColor(red: 1.0, green: 0.75, blue: 0.15, alpha: 1)
-        case .appleBLE: color = UIColor(red: 0.15, green: 1.0, blue: 1.0, alpha: 1)
-        case .ble: color = UIColor(red: 0.5, green: 1.0, blue: 0.4, alpha: 1)
-        case .friend: color = UIColor(red: 1.0, green: 0.3, blue: 0.85, alpha: 1)
+        if isPhone || kind == .friend {
+            color = .systemRed
+        } else {
+            switch kind {
+            case .uwb: color = UIColor(red: 1.0, green: 0.75, blue: 0.15, alpha: 1)
+            case .appleBLE, .ble, .friend:
+                color = UIColor(red: 0.25, green: 0.72, blue: 0.68, alpha: highlighted ? 0.85 : 0.55)
+            }
         }
         let coreAlpha: CGFloat = highlighted ? 1.0 : 0.9
         marker.model?.materials = [UnlitMaterial(color: color.withAlphaComponent(coreAlpha))]
@@ -530,6 +533,7 @@ struct BLEMarkerSnapshot {
     let position: SIMD3<Float>
     let kind: TargetKind
     let highlighted: Bool
+    let isPhoneDevice: Bool
 }
 
 private final class PersistentMeshChunk {

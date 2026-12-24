@@ -49,6 +49,7 @@ struct RadarBlip: Identifiable {
     let distance: Float
     /// Radians relative to camera heading, 0 = up, positive = clockwise/right
     let bearing: Float
+    var isPhoneDevice: Bool = false
 }
 
 /// Call of Duty style handheld heartbeat sensor.
@@ -214,7 +215,7 @@ struct HeartbeatSensorView: View {
                 ctx.stroke(diamond, with: .color(.red.opacity(0.9)), lineWidth: 1)
             case .friend:
                 let s: CGFloat = expanded ? 7 : 5
-                let color = Color(red: 1.0, green: 0.3, blue: 0.85)
+                let color = Color.red
                 let haloR = s * (2 + CGFloat(pulse))
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
                          with: .color(color.opacity(0.15 + 0.4 * glow)))
@@ -227,12 +228,12 @@ struct HeartbeatSensorView: View {
                 ctx.fill(dia, with: .color(color))
             case .appleBLE, .ble:
                 let s: CGFloat = expanded ? 5 : 3.5
-                let color: Color = b.kind == .appleBLE ? Color(red: 0.2, green: 1.0, blue: 1.0) : Color(red: 0.5, green: 1.0, blue: 0.4)
+                let color: Color = b.isPhoneDevice ? Color.red : Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.7)
                 let haloR = s * (2 + CGFloat(pulse))
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
-                         with: .color(color.opacity(0.12 + 0.35 * glow)))
+                         with: .color(color.opacity(b.isPhoneDevice ? 0.22 + 0.45 * glow : 0.08 + 0.2 * glow)))
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - s, y: p.y - s, width: s * 2, height: s * 2)),
-                         with: .color(color.opacity(0.6 + 0.4 * glow)))
+                         with: .color(color.opacity(b.isPhoneDevice ? 0.95 : 0.55 + 0.25 * glow)))
             }
         }
     }
