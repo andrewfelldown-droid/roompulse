@@ -22,8 +22,6 @@ targets:
       - path: RoomPulse
         excludes:
           - Info.plist
-    info:
-      path: RoomPulse/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.drewfelldown.roompulse
