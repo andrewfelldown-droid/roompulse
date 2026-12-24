@@ -253,7 +253,12 @@ struct ContentView: View {
     @State private var showModMenu = false
     @State private var hudVisible = true
     @State private var showDevices = false
+    @State private var fusionOpen = false
+    @State private var telemetryOpen = false
+    @State private var radarOpen = true
+    @State private var toolsOpen = false
     private let refresh = Timer.publish(every: 1.0 / 15.0, on: .main, in: .common).autoconnect()
+    private let tabSpring = Animation.spring(response: 0.32, dampingFraction: 0.82)
 
     var body: some View {
         ZStack {
@@ -276,35 +281,17 @@ struct ContentView: View {
                     .ignoresSafeArea()
             }
 
-            if hudVisible {
-                VStack(spacing: 8) {
-                    topBar
-                    FusionBarView(model: model, showCallsignEditor: $showCallsignEditor)
-                    Spacer()
-                    HStack(alignment: .bottom) {
-                        HeartbeatSensorView(blips: model.blips, soundEnabled: true, expanded: $heartbeatExpanded,
-                                            maxRangeMeters: model.settings.radarMaxRangeM,
-                                            sweepSpeed: model.settings.radarSweepSpeed)
-                        Spacer()
-                        telemetryCard
-                    }
+            VStack(spacing: 8) {
+                topBar
+                if hudVisible {
+                    collapsibleHUD
+                } else {
+                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                .padding(.bottom, 12)
-            } else {
-                VStack {
-                    HStack {
-                        hudToggleButton
-                        Spacer()
-                        devicesButton
-                    }
-                    viewModeBar
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
             }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
 
             if showModMenu {
                 Color.black.opacity(0.35)
@@ -353,15 +340,114 @@ struct ContentView: View {
         }
     }
 
+    private var collapsibleHUD: some View {
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HUDTabPill(title: "FUSION", expanded: fusionOpen) {
+                        withAnimation(tabSpring) { fusionOpen.toggle() }
+                    }
+                    if fusionOpen {
+                        FusionBarView(model: model, showCallsignEditor: $showCallsignEditor)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    HUDTabPill(title: "TOOLS", expanded: toolsOpen) {
+                        withAnimation(tabSpring) { toolsOpen.toggle() }
+                    }
+                    if toolsOpen {
+                        toolsPanel
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(alignment: .bottom, spacing: 8) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if radarOpen {
+                        HeartbeatSensorView(blips: model.blips, soundEnabled: true, expanded: $heartbeatExpanded,
+                                            maxRangeMeters: model.settings.radarMaxRangeM,
+                                            sweepSpeed: model.settings.radarSweepSpeed)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    HUDTabPill(title: "RADAR", expanded: radarOpen) {
+                        withAnimation(tabSpring) { radarOpen.toggle() }
+                    }
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 8) {
+                    if telemetryOpen {
+                        telemetryCard
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    HUDTabPill(title: "TELEMETRY", expanded: telemetryOpen) {
+                        withAnimation(tabSpring) { telemetryOpen.toggle() }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var toolsPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("TOOLS")
+                .font(.system(size: 10, weight: .black, design: .monospaced))
+                .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ToggleChip(title: "LiDAR Mesh", isOn: model.settings.lidarMeshEnabled) {
+                        model.settings.lidarMeshEnabled.toggle()
+                    }
+                    ToggleChip(title: "BLE Scan", isOn: model.settings.bleScanEnabled) {
+                        model.settings.bleScanEnabled.toggle()
+                    }
+                    ToggleChip(title: model.settings.bleFilter.chipTitle, isOn: model.settings.bleFilter != .all) {
+                        model.settings.bleFilter = model.settings.bleFilter.next()
+                    }
+                    ToggleChip(title: "UWB Lock", isOn: model.settings.uwbEnabled) {
+                        model.settings.uwbEnabled.toggle()
+                    }
+                    ToggleChip(title: "Sonar", isOn: model.settings.sonarEnabled) {
+                        model.settings.sonarEnabled.toggle()
+                    }
+                    ToggleChip(title: "RF Map", isOn: model.settings.rfHeatmapEnabled) {
+                        model.settings.rfHeatmapEnabled.toggle()
+                    }
+                    ToggleChip(title: model.beacon.broadcasting ? "Beacon TX: ON" : "Beacon TX: OFF", isOn: model.settings.beaconTxEnabled) {
+                        model.settings.beaconTxEnabled.toggle()
+                    }
+                    ToggleChip(title: model.autoMagMarkers ? "Auto MAG Mark" : "Manual MAG Mark", isOn: model.settings.autoPinMagMarkers) {
+                        model.settings.autoPinMagMarkers.toggle()
+                    }
+                    ToggleChip(title: "PIN MAG (\(model.ar.markerCount))", isOn: false) {
+                        model.ar.dropMagneticMarker(automatic: false)
+                    }
+                    ToggleChip(title: "Clear (\(model.ar.orbCount + model.ar.markerCount + model.ar.rfCloudCount))", isOn: false) {
+                        model.ar.clearOrbs()
+                        model.rf.clearClouds()
+                        model.objectWillChange.send()
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.22), lineWidth: 1))
+    }
+
     private var hudToggleButton: some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.2)) { hudVisible.toggle() }
+            withAnimation(tabSpring) { hudVisible.toggle() }
         } label: {
             Text(hudVisible ? "HIDE HUD" : "SHOW HUD")
                 .font(.system(size: 11, weight: .black, design: .monospaced))
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.black.opacity(0.62))
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial)
                 .foregroundColor(.white)
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
@@ -384,19 +470,6 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    private var viewModeBar: some View {
-        HStack(spacing: 8) {
-            ForEach(MeshViewMode.allCases) { mode in
-                ToggleChip(title: mode.title, isOn: model.settings.meshView == mode) {
-                    model.settings.meshView = mode
-                }
-            }
-        }
-        .padding(8)
-        .background(Color.black.opacity(0.45))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-
     // MARK: - Top bar
 
     /// Round 4: prominent MODS button pinned to the top-right of the HUD.
@@ -410,7 +483,7 @@ struct ContentView: View {
             }
             .font(.system(size: 12, weight: .black, design: .monospaced))
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, 8)
             .background(Color(red: 1.0, green: 0.55, blue: 0.1))
             .foregroundColor(.black)
             .clipShape(Capsule())
@@ -419,59 +492,38 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
-    private var topBar: some View {
-        VStack(spacing: 6) {
-            HStack {
-                hudToggleButton
-                Text("ROOMPULSE")
-                    .font(.system(size: 14, weight: .black, design: .monospaced))
-                    .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
-                Spacer()
-                Text(model.ar.trackingText.uppercased())
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.8))
-                devicesButton
-                modsButton
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    // Round 4: top-bar chips read/write ModMenuSettings (same source as the MODS menu).
-                    ToggleChip(title: "LiDAR Mesh", isOn: model.settings.lidarMeshEnabled) {
-                        model.settings.lidarMeshEnabled.toggle()
-                    }
-                    ToggleChip(title: model.settings.meshView.chipTitle, isOn: model.settings.lidarMeshEnabled) {
-                        model.settings.meshView = model.settings.meshView.next()
-                    }
-                    ToggleChip(title: "BLE Scan", isOn: model.settings.bleScanEnabled) {
-                        model.settings.bleScanEnabled.toggle()
-                    }
-                    ToggleChip(title: model.settings.bleFilter.chipTitle, isOn: model.settings.bleFilter != .all) {
-                        model.settings.bleFilter = model.settings.bleFilter.next()
-                    }
-                    ToggleChip(title: "UWB Lock", isOn: model.settings.uwbEnabled) {
-                        model.settings.uwbEnabled.toggle()
-                    }
-                    ToggleChip(title: "Sonar", isOn: model.settings.sonarEnabled) {
-                        model.settings.sonarEnabled.toggle()
-                    }
-                    ToggleChip(title: "RF Map", isOn: model.settings.rfHeatmapEnabled) {
-                        model.settings.rfHeatmapEnabled.toggle()
-                    }
-                    ToggleChip(title: "Clear (\(model.ar.orbCount + model.ar.markerCount + model.ar.rfCloudCount))", isOn: false) {
-                        model.ar.clearOrbs()
-                        model.rf.clearClouds()
-                        model.objectWillChange.send()
-                    }
-                }
-            }
-            Text(model.settings.orbTapEnabled ? "Tap anywhere to launch a neon orb" : "Aim at a device to light up its name")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(.white.opacity(0.6))
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private var viewModeButton: some View {
+        Button {
+            model.settings.meshView = model.settings.meshView.next()
+        } label: {
+            Text(model.settings.meshView.chipTitle)
+                .font(.system(size: 11, weight: .black, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial)
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.3), lineWidth: 1))
         }
-        .padding(10)
-        .background(Color.black.opacity(0.45))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .buttonStyle(.plain)
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            hudToggleButton
+            Text("ROOMPULSE")
+                .font(.system(size: 13, weight: .black, design: .monospaced))
+                .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
+            Spacer(minLength: 4)
+            viewModeButton
+            devicesButton
+            modsButton
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.18), lineWidth: 1))
     }
 
     // MARK: - Telemetry
@@ -527,6 +579,28 @@ struct ContentView: View {
             Text(k).foregroundColor(.green.opacity(0.8)).frame(width: 52, alignment: .leading)
             Text(v).lineLimit(2)
         }
+    }
+}
+
+struct HUDTabPill: View {
+    let title: String
+    let expanded: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("\(title) \(expanded ? "▴" : "▾")")
+                .font(.system(size: 12, weight: .black, design: .monospaced))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(minHeight: 40)
+                .background(.ultraThinMaterial)
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color(red: 0.2, green: 1.0, blue: 0.9).opacity(0.7), lineWidth: 1.2))
+                .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
     }
 }
 
