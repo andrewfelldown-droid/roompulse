@@ -173,7 +173,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         orb.generateCollisionShapes(recursive: false)
         orb.physicsBody = PhysicsBodyComponent(shapes: [shape], mass: 0.15, material: physicsMaterial, mode: .dynamic)
         if var body = orb.physicsBody {
-            body.linearDamping = 0.05
+            if #available(iOS 18.0, *) { body.linearDamping = 0.05 }
             orb.physicsBody = body
         }
 
