@@ -90,6 +90,23 @@ struct ModMenuView: View {
     private var lidarSection: some View {
         ModSection(icon: "cube.transparent", title: "LIDAR & ORBS") {
             ModToggleRow(title: "LiDAR Neon Mesh", isOn: $settings.lidarMeshEnabled)
+            Button {
+                settings.meshView = settings.meshView.next()
+            } label: {
+                HStack {
+                    Text("View Mode")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(settings.meshView.title.uppercased())
+                        .font(.system(size: 11, weight: .black, design: .monospaced))
+                        .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
+                }
+            }
+            .buttonStyle(.plain)
+            ModSliderRow(title: "Mesh Opacity", valueText: String(format: "%.0f%%", settings.meshOpacity * 100),
+                         value: $settings.meshOpacity, range: 0.08...1.0)
+            ModToggleRow(title: "Tap to Launch Neon Orbs", isOn: $settings.orbTapEnabled)
             ModSliderRow(title: "Orb Launch Speed", valueText: String(format: "%.1f m/s", settings.orbLaunchSpeed),
                          value: $settings.orbLaunchSpeed, range: 2.0...16.0)
             ModSliderRow(title: "Orb Bounce Strength", valueText: String(format: "%.2f", settings.orbRestitution),
@@ -100,7 +117,20 @@ struct ModMenuView: View {
     private var bleSection: some View {
         ModSection(icon: "dot.radiowaves.left.and.right", title: "PASSIVE BLE SCANNER") {
             ModToggleRow(title: "BLE Scan", isOn: $settings.bleScanEnabled)
-            ModToggleRow(title: "Apple Devices Only", isOn: $settings.bleAppleOnly)
+            Button {
+                settings.bleFilter = settings.bleFilter.next()
+            } label: {
+                HStack {
+                    Text("BLE Filter")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                    Spacer()
+                    Text(settings.bleFilter.title.uppercased())
+                        .font(.system(size: 11, weight: .black, design: .monospaced))
+                        .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
+                }
+            }
+            .buttonStyle(.plain)
             ModSliderRowD(title: "RSSI Smoothing (new sample weight)", valueText: String(format: "%.2f", settings.bleSmoothing),
                           value: $settings.bleSmoothing, range: 0.05...0.90)
             ModSliderRowD(title: "Path-Loss Exponent (distance scale)", valueText: String(format: "n = %.1f", settings.blePathLossExponent),

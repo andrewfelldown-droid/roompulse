@@ -35,11 +35,25 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var meshVisible: Bool = true {
         didSet { applyMeshVisibility() }
     }
+    @Published private(set) var persistedMeshCount: Int = 0
+    var meshViewMode: MeshViewMode = .wireframe {
+        didSet { applyMeshVisibility() }
+    }
+    var meshOpacity: Float = 0.55 {
+        didSet { applyMeshVisibility() }
+    }
+    var orbTapEnabled: Bool = false
 
     let arView: ARView
     private let orbAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    private let meshAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    private let bleAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private var orbs: [ModelEntity] = []
     private let maxOrbs = 24
+    private var persistedMeshes: [UUID: PersistentMeshChunk] = [:]
+    private var lastMeshRebuild: [UUID: TimeInterval] = [:]
+
+    private var bleMarkers: [String: ModelEntity] = [:]
 
     /// Latest camera transform (world). Updated every AR frame on the main thread.
     private(set) var cameraTransform: simd_float4x4 = matrix_identity_float4x4
@@ -51,6 +65,8 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         arView.session.delegate = self
         arView.session.delegateQueue = .main
         arView.scene.addAnchor(orbAnchor)
+        arView.scene.addAnchor(meshAnchor)
+        arView.scene.addAnchor(bleAnchor)
         arView.renderOptions.insert(.disableMotionBlur)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -78,6 +94,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             config.frameSemantics.insert(.sceneDepth)
         }
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+        clearPersistedMeshes()
 
         var opts: ARView.Environment.SceneUnderstanding.Options = []
         opts.insert(.occlusion)
@@ -97,14 +114,40 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func applyMeshVisibility() {
-        if meshVisible {
-            arView.debugOptions.insert(.showSceneUnderstanding)
-        } else {
-            arView.debugOptions.remove(.showSceneUnderstanding)
+        // Custom persistent meshes replace the live debug overlay so rooms stay modeled
+        // after they leave the ~5 m instant LiDAR window.
+        arView.debugOptions.remove(.showSceneUnderstanding)
+        let show = meshVisible && meshViewMode != .minimal
+        for (_, chunk) in persistedMeshes {
+            chunk.apply(mode: meshViewMode, opacity: meshOpacity, visible: show)
         }
     }
 
+    func setMeshViewMode(_ mode: MeshViewMode) {
+        meshViewMode = mode
+    }
+
+    func setMeshOpacity(_ opacity: Float) {
+        meshOpacity = min(max(opacity, 0.08), 1.0)
+    }
+
     // MARK: - ARSessionDelegate
+
+    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        ingestMeshAnchors(anchors, force: true)
+    }
+
+    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        ingestMeshAnchors(anchors, force: false)
+    }
+
+    func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        // Keep the last generated mesh so previously scanned rooms stay visible.
+        for anchor in anchors {
+            guard let mesh = anchor as? ARMeshAnchor, let chunk = persistedMeshes[mesh.identifier] else { continue }
+            chunk.root.transform = Transform(matrix: mesh.transform)
+        }
+    }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         cameraTransform = frame.camera.transform
@@ -147,6 +190,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: - Physics orbs
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard orbTapEnabled else { return }
         launchOrb()
     }
 
@@ -282,7 +326,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                                         relativeTo: nil)
         for h in hits {
             // Ignore our own orbs / markers.
-            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" { continue }
+            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" { continue }
             let d = simd_distance(h.position, origin)
             if d > 0.1 { return (h.position, d) }
         }
@@ -357,14 +401,110 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
 
     // MARK: - Projection helpers
 
-    /// World position of a target. Uses exact UWB world position when available, otherwise
-    /// places the BLE estimate along its peak-RSSI heading from the current camera position.
+    /// World position of a target. Uses exact UWB / refined BLE world position when available,
+    /// otherwise places the BLE estimate along its peak-RSSI heading from the current camera.
     func worldPosition(for target: SensorTarget) -> SIMD3<Float>? {
         if let p = target.worldPosition { return p }
         guard let yaw = target.worldYaw else { return nil }
         let cam = cameraTransform
         let origin = SensorMath.cameraPosition(cam)
         return origin + SensorMath.direction(forYaw: yaw) * target.distance
+    }
+
+    // MARK: - Persistent LiDAR mesh
+
+    private func ingestMeshAnchors(_ anchors: [ARAnchor], force: Bool) {
+        let now = Date().timeIntervalSinceReferenceDate
+        for anchor in anchors {
+            guard let mesh = anchor as? ARMeshAnchor else { continue }
+            if !force, let last = lastMeshRebuild[mesh.identifier], now - last < 0.35 { 
+                persistedMeshes[mesh.identifier]?.root.transform = Transform(matrix: mesh.transform)
+                continue
+            }
+            rebuildPersistentMesh(mesh)
+            lastMeshRebuild[mesh.identifier] = now
+        }
+        persistedMeshCount = persistedMeshes.count
+    }
+
+    private func rebuildPersistentMesh(_ anchor: ARMeshAnchor) {
+        let chunk: PersistentMeshChunk
+        if let existing = persistedMeshes[anchor.identifier] {
+            chunk = existing
+        } else {
+            chunk = PersistentMeshChunk()
+            meshAnchor.addChild(chunk.root)
+            persistedMeshes[anchor.identifier] = chunk
+        }
+        chunk.root.transform = Transform(matrix: anchor.transform)
+        if let solid = LiDARMeshGeometry.triangleMesh(from: anchor.geometry) {
+            chunk.solid.model = ModelComponent(mesh: solid, materials: chunk.solid.model?.materials ?? [UnlitMaterial(color: .cyan)])
+        }
+        if let wire = LiDARMeshGeometry.wireframeMesh(from: anchor.geometry) {
+            chunk.wire.model = ModelComponent(mesh: wire, materials: chunk.wire.model?.materials ?? [UnlitMaterial(color: .cyan)])
+        }
+        chunk.apply(mode: meshViewMode, opacity: meshOpacity, visible: meshVisible && meshViewMode != .minimal)
+    }
+
+    private func clearPersistedMeshes() {
+        for (_, chunk) in persistedMeshes { chunk.root.removeFromParent() }
+        persistedMeshes.removeAll()
+        lastMeshRebuild.removeAll()
+        persistedMeshCount = 0
+    }
+
+    // MARK: - BLE 3D markers
+
+    func syncBLEMarkers(_ items: [BLEMarkerSnapshot]) {
+        var seen = Set<String>()
+        for item in items {
+            seen.insert(item.id)
+            let marker: ModelEntity
+            if let existing = bleMarkers[item.id] {
+                marker = existing
+            } else {
+                marker = makeBLEMarker()
+                bleAnchor.addChild(marker)
+                bleMarkers[item.id] = marker
+            }
+            marker.position = item.position
+            marker.isEnabled = true
+            let scale: Float = item.highlighted ? 1.55 : 1.0
+            marker.scale = SIMD3<Float>(repeating: scale)
+            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted)
+        }
+        for (id, marker) in bleMarkers where !seen.contains(id) {
+            marker.removeFromParent()
+            bleMarkers.removeValue(forKey: id)
+        }
+    }
+
+    private func makeBLEMarker() -> ModelEntity {
+        let core = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.045),
+                               materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 1))])
+        core.name = "rp-ble"
+        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.08),
+                               materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 0.28))])
+        halo.name = "rp-ble"
+        core.addChild(halo)
+        return core
+    }
+
+    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool) {
+        let color: UIColor
+        switch kind {
+        case .uwb: color = UIColor(red: 1.0, green: 0.75, blue: 0.15, alpha: 1)
+        case .appleBLE: color = UIColor(red: 0.15, green: 1.0, blue: 1.0, alpha: 1)
+        case .ble: color = UIColor(red: 0.5, green: 1.0, blue: 0.4, alpha: 1)
+        case .friend: color = UIColor(red: 1.0, green: 0.3, blue: 0.85, alpha: 1)
+        }
+        let coreAlpha: CGFloat = highlighted ? 1.0 : 0.9
+        marker.model?.materials = [UnlitMaterial(color: color.withAlphaComponent(coreAlpha))]
+        if let halo = marker.children.first as? ModelEntity {
+            var mat = UnlitMaterial(color: color.withAlphaComponent(highlighted ? 0.55 : 0.25))
+            mat.blending = .transparent(opacity: .init(floatLiteral: highlighted ? 0.55 : 0.25))
+            halo.model?.materials = [mat]
+        }
     }
 
     /// Projects a world point to view coordinates. If the point is behind the camera, returns
@@ -382,5 +522,58 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         let x: CGFloat = local.x >= 0 ? size.width - 36 : 36
         let y = size.height * 0.5
         return (CGPoint(x: x, y: y), true)
+    }
+}
+
+struct BLEMarkerSnapshot {
+    let id: String
+    let position: SIMD3<Float>
+    let kind: TargetKind
+    let highlighted: Bool
+}
+
+private final class PersistentMeshChunk {
+    let root = Entity()
+    let solid = ModelEntity()
+    let wire = ModelEntity()
+
+    init() {
+        root.name = "rp-mesh"
+        solid.name = "rp-mesh"
+        wire.name = "rp-mesh"
+        root.addChild(solid)
+        root.addChild(wire)
+    }
+
+    func apply(mode: MeshViewMode, opacity: Float, visible: Bool) {
+        root.isEnabled = visible
+        guard visible else { return }
+        let o = min(max(opacity, 0.08), 1.0)
+        switch mode {
+        case .wireframe:
+            solid.isEnabled = false
+            wire.isEnabled = true
+            var mat = UnlitMaterial(color: UIColor(red: 0.15, green: 1.0, blue: 0.85, alpha: CGFloat(o)))
+            mat.blending = .transparent(opacity: .init(floatLiteral: o))
+            wire.model?.materials = [mat]
+        case .solidShaded:
+            solid.isEnabled = true
+            wire.isEnabled = false
+            var mat = UnlitMaterial(color: UIColor(red: 0.18, green: 0.55, blue: 0.95, alpha: CGFloat(o * 0.72)))
+            mat.blending = .transparent(opacity: .init(floatLiteral: min(o * 0.72, 1)))
+            solid.model?.materials = [mat]
+        case .xrayGlow:
+            solid.isEnabled = true
+            wire.isEnabled = true
+            var fill = UnlitMaterial(color: UIColor(red: 0.55, green: 0.25, blue: 1.0, alpha: CGFloat(o * 0.38)))
+            fill.blending = .transparent(opacity: .init(floatLiteral: min(o * 0.38, 1)))
+            solid.model?.materials = [fill]
+            var glow = UnlitMaterial(color: UIColor(red: 0.35, green: 1.0, blue: 1.0, alpha: CGFloat(min(o + 0.2, 1))))
+            glow.blending = .transparent(opacity: .init(floatLiteral: min(o + 0.2, 1)))
+            wire.model?.materials = [glow]
+        case .minimal:
+            solid.isEnabled = false
+            wire.isEnabled = false
+        }
     }
 }

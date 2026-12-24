@@ -53,6 +53,14 @@ enum SensorMath {
         SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
     }
 
+    /// Camera look direction in ARKit world space (-Z).
+    static func cameraForward(_ t: simd_float4x4) -> SIMD3<Float> {
+        let f = SIMD3<Float>(-t.columns.2.x, -t.columns.2.y, -t.columns.2.z)
+        let len = simd_length(f)
+        if len < 1e-4 { return SIMD3<Float>(0, 0, -1) }
+        return f / len
+    }
+
     /// Wrap angle to (-pi, pi].
     static func wrapAngle(_ a: Float) -> Float {
         var x = a

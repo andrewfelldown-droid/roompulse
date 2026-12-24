@@ -1,6 +1,7 @@
 import Foundation
 import CoreBluetooth
 import Combine
+import simd
 
 /// Passive BLE scanner: listens to every advertising Bluetooth device nearby (unpaired),
 /// smooths RSSI, estimates distance, and tracks the camera heading where each device was loudest
@@ -21,6 +22,10 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var isFriend: Bool = false
         var friendCallsign: String? = nil
         var pingSequence: Int? = nil
+        var worldPosition: SIMD3<Float>? = nil
+        var peakCameraPosition: SIMD3<Float>? = nil
+        var peakForward: SIMD3<Float>? = nil
+        var manufacturerFallback: String = "BLE Device"
     }
 
     @Published private(set) var devices: [Device] = []
@@ -28,8 +33,8 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     @Published var enabled: Bool = true {
         didSet { enabled ? startScanIfPossible() : stopScan() }
     }
-    /// Show only Apple devices (iPhone / AirPods / Watch / Find My) vs every BLE advertiser.
-    @Published var appleOnly: Bool = true
+    /// Cycle All / Apple / RoomPulse. Default All so nearby BLE devices appear immediately.
+    @Published var filterMode: BLEFilterMode = .all
 
     // Incoming friend ping events (RoomPulse beacon whose ping counter increased).
     @Published private(set) var lastFriendPingName: String = ""
@@ -38,6 +43,8 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
 
     /// Latest camera yaw supplied by the AR manager (main thread).
     var currentYaw: Float = 0
+    /// Latest AR camera transform, used to place and refine BLE world positions.
+    var cameraTransform: simd_float4x4 = matrix_identity_float4x4
 
     /// Round 4 mod settings: weight of each new RSSI sample (0.05...0.90) and path-loss exponent (1.6...4.0).
     var smoothingAlpha: Float = 0.25
@@ -123,6 +130,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         }
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
         let tx = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.floatValue
+        let manufacturerFallback = Self.manufacturerLabel(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, isApple: isApple, appleKind: appleKind)
 
         // RoomPulse Friend Beacon detection: service UUID or "RP:" local-name prefix.
         var isFriend = false
@@ -157,12 +165,14 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             }
             if isFriend { d.isFriend = true }
             if let fc = friendCallsign, !fc.isEmpty { d.friendCallsign = fc }
+            if d.manufacturerFallback == "BLE Device" { d.manufacturerFallback = manufacturerFallback }
             if let seq = pingSeq {
                 if let prev = d.pingSequence, seq != prev {
                     fireFriendPing(name: d.friendCallsign ?? "FRIEND")
                 }
                 d.pingSequence = seq
             }
+            refineWorldPosition(&d, rssi: d.smoothedRSSI, isNewPeak: d.smoothedRSSI >= decayedPeak)
             store[id] = d
         } else {
             var d = Device(id: id,
@@ -178,9 +188,57 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.isFriend = isFriend
             d.friendCallsign = friendCallsign
             d.pingSequence = pingSeq
+            d.manufacturerFallback = manufacturerFallback
+            refineWorldPosition(&d, rssi: rssi, isNewPeak: true)
             store[id] = d
         }
         publish()
+    }
+
+    /// Places a newly seen device along the current camera heading, then pulls its
+    /// world position toward the heading where RSSI peaks as the user pans or walks.
+    private func refineWorldPosition(_ device: inout Device, rssi: Float, isNewPeak: Bool) {
+        let dist = Self.estimateDistance(rssi: rssi, txPower: device.txPower, exponent: pathLossExponent)
+        let origin = SensorMath.cameraPosition(cameraTransform)
+        let forward = SensorMath.cameraForward(cameraTransform)
+        if device.worldPosition == nil || isNewPeak {
+            let candidate = origin + forward * dist
+            if let old = device.worldPosition {
+                device.worldPosition = old * 0.62 + candidate * 0.38
+            } else {
+                device.worldPosition = candidate
+            }
+            device.peakCameraPosition = origin
+            device.peakForward = forward
+            device.peakYaw = currentYaw
+        } else if let peakOrigin = device.peakCameraPosition, let peakFwd = device.peakForward {
+            let candidate = peakOrigin + peakFwd * dist
+            if let old = device.worldPosition {
+                device.worldPosition = old * 0.88 + candidate * 0.12
+            } else {
+                device.worldPosition = candidate
+            }
+        }
+    }
+
+    /// Called from the HUD tick so positions keep refining between advertisement packets.
+    func refineWorldPositions() {
+        for (id, device) in store {
+            var updated = device
+            refineWorldPosition(&updated, rssi: updated.smoothedRSSI, isNewPeak: false)
+            store[id] = updated
+        }
+        publish()
+    }
+
+    func displayName(for device: Device) -> String {
+        if device.isFriend {
+            if let callsign = device.friendCallsign, !callsign.isEmpty { return callsign }
+            return "FRIEND"
+        }
+        if let name = device.name, !name.isEmpty { return name }
+        if device.isApple { return device.appleKind }
+        return device.manufacturerFallback
     }
 
     /// Best-effort label from Apple Continuity packet type (first byte after company ID).
@@ -198,6 +256,23 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         case 0x10: return "Apple Nearby Info"
         case 0x12: return "Find My (Apple)"
         default: return "Apple Device"
+        }
+    }
+
+    private static func manufacturerLabel(_ data: Data?, isApple: Bool, appleKind: String) -> String {
+        if isApple { return appleKind }
+        guard let data = data, data.count >= 2 else { return "BLE Device" }
+        let bytes = [UInt8](data)
+        let company = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+        switch company {
+        case 0x0006: return "Microsoft"
+        case 0x000F: return "Broadcom"
+        case 0x0075: return "Samsung"
+        case 0x00E0: return "Google"
+        case 0x0087: return "Garmin"
+        case 0x0157: return "Huawei"
+        case 0x038F: return "Xiaomi"
+        default: return String(format: "BLE %04X", company)
         }
     }
 
@@ -237,29 +312,38 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     func targets() -> [SensorTarget] {
         guard enabled else { return [] }
         return devices.compactMap { d in
-            if appleOnly && !d.isApple && !d.isFriend { return nil }
+            switch filterMode {
+            case .all:
+                break
+            case .apple:
+                if !d.isApple && !d.isFriend { return nil }
+            case .roomPulse:
+                if !d.isFriend { return nil }
+            }
             let dist = Self.estimateDistance(rssi: d.smoothedRSSI, txPower: d.txPower, exponent: pathLossExponent)
-            var label: String
-            if let n = d.name, !n.isEmpty {
-                label = n
-            } else {
-                label = d.isApple ? d.appleKind : "BLE Device"
-            }
             var kind: TargetKind = d.isApple ? .appleBLE : .ble
-            if d.isFriend {
-                kind = .friend
-                label = (d.friendCallsign?.isEmpty == false) ? d.friendCallsign! : "FRIEND"
-            }
+            if d.isFriend { kind = .friend }
             return SensorTarget(id: "ble-" + d.id.uuidString,
                                 kind: kind,
-                                label: label,
+                                label: displayName(for: d),
                                 distance: dist,
                                 worldYaw: d.peakYaw,
-                                worldPosition: nil,
+                                worldPosition: d.worldPosition,
                                 relativeDirection: nil,
                                 rssi: d.smoothedRSSI,
                                 lastSeen: d.lastSeen,
                                 isApple: d.isApple)
         }
+    }
+
+    func visibleDevices() -> [Device] {
+        devices.filter { d in
+            switch filterMode {
+            case .all: return true
+            case .apple: return d.isApple || d.isFriend
+            case .roomPulse: return d.isFriend
+            }
+        }
+        .sorted { $0.smoothedRSSI > $1.smoothedRSSI }
     }
 }
