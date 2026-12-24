@@ -36,6 +36,8 @@ struct SensorTarget: Identifiable, Equatable {
     var rssi: Float?
     var lastSeen: Date
     var isApple: Bool
+    var isPhoneDevice: Bool = false
+    var isMapped: Bool = false
 
     var isUWB: Bool { kind == .uwb }
 }

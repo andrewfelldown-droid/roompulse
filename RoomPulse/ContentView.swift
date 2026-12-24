@@ -12,6 +12,9 @@ struct ReticleItem: Identifiable {
     let distance: Float
     let highlighted: Bool
     let rssi: Float?
+    let isPhoneDevice: Bool
+    let showsLabel: Bool
+    let compactLabel: Bool
 }
 
 final class AppModel: ObservableObject {
@@ -42,6 +45,7 @@ final class AppModel: ObservableObject {
     @Published var blips: [RadarBlip] = []
     @Published var targets: [SensorTarget] = []
     @Published var lockedTargetID: String? = nil
+    @Published var lockedWalkHint: String? = nil
 
     private var started = false
 
@@ -148,9 +152,42 @@ final class AppModel: ObservableObject {
         var bleMarkers: [BLEMarkerSnapshot] = []
         let viewBounds = ar.arView.bounds
         let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
+        lockedWalkHint = nil
 
+        var visibleAR: [SensorTarget] = []
         for t in ts {
-            // Radar bearing
+            if t.isUWB {
+                visibleAR.append(t)
+                continue
+            }
+            let locked = lockedTargetID == t.id
+            if locked && !t.isMapped {
+                lockedWalkHint = String(format: "Walk 4–6 ft to triangulate %@ · %.1fm", t.label, t.distance)
+            }
+            let strongEnough = (t.rssi ?? -120) >= -90
+            if t.isMapped && strongEnough {
+                visibleAR.append(t)
+            } else if locked && t.isMapped {
+                visibleAR.append(t)
+            }
+        }
+
+        var aimedID: String? = nil
+        var aimedScore = Double.greatestFiniteMagnitude
+        for t in visibleAR {
+            guard let world = t.worldPosition ?? ar.worldPosition(for: t), let proj = ar.project(world), !proj.behind else { continue }
+            let dx = Double(proj.point.x - center.x)
+            let dy = Double(proj.point.y - center.y)
+            let score = hypot(dx, dy)
+            if score < 78 && score < aimedScore {
+                aimedScore = score
+                aimedID = t.id
+            }
+        }
+
+        let compactIDs = Set(visibleAR.filter { !$0.isUWB }.sorted { ($0.rssi ?? -120) > ($1.rssi ?? -120) }.prefix(3).map { $0.id })
+
+        for t in visibleAR {
             var bearing: Float? = nil
             if let p = t.worldPosition {
                 bearing = SensorMath.relativeBearing(to: p, camera: cam)
@@ -160,45 +197,60 @@ final class AppModel: ObservableObject {
                 bearing = SensorMath.wrapAngle(yaw - SensorMath.cameraYaw(cam))
             }
             if let b = bearing {
-                newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b))
+                newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b, isPhoneDevice: t.isPhoneDevice || t.kind == .friend))
             }
 
-            // Screen reticle (through-wall overlay, always drawn on top of the AR view)
-            guard let world = ar.worldPosition(for: t), let proj = ar.project(world) else { continue }
+            guard let world = t.worldPosition ?? ar.worldPosition(for: t), let proj = ar.project(world) else { continue }
             var pt = proj.point
             if viewBounds.width > 0 {
                 pt.x = min(max(pt.x, 40), viewBounds.width - 40)
                 pt.y = min(max(pt.y, 120), viewBounds.height - 160)
             }
-            let dx = Double(proj.point.x - center.x)
-            let dy = Double(proj.point.y - center.y)
-            let aimed = !proj.behind && hypot(dx, dy) < 78
             let locked = lockedTargetID == t.id
+            let aimed = aimedID == t.id
             let highlighted = aimed || locked
             if t.kind != .uwb {
-                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted))
+                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend))
             }
-            let tag: String
-            switch t.kind {
-            case .uwb: tag = "UWB LOCK"
-            case .appleBLE: tag = "APPLE DEVICE"
-            case .ble: tag = "BLE DEVICE"
-            case .friend: tag = "RP FRIEND"
-            }
-            let name = t.kind == .uwb ? "" : " \(t.label)"
-            var text = "\(tag)\(name) · " + String(format: "%.2fm", t.distance)
-            if highlighted, let rssi = t.rssi {
-                text += String(format: " · %.0f dBm", rssi)
+            let showsFull = highlighted
+            let showsCompact = !showsFull && compactIDs.contains(t.id)
+            var text = t.label
+            if showsFull {
+                text += " · " + String(format: "%.2fm", t.distance)
+                if let rssi = t.rssi { text += String(format: " · %.0f dBm", rssi) }
+                if locked { text = "LOCK · " + text }
+            } else if showsCompact {
+                text += " · " + String(format: "%.1fm", t.distance)
             }
             if proj.behind { text += " ◂ BEHIND" }
-            if locked { text = "LOCK · " + text }
-            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi))
+            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, showsLabel: showsFull || showsCompact || t.isUWB, compactLabel: showsCompact))
         }
+
+        newReticles = Self.deoverlapLabels(newReticles)
         ar.syncBLEMarkers(bleOn ? bleMarkers : [])
-        // Magnetic anomaly markers projected as overlay labels too (they are visible 3D objects on the wall).
         reticles = newReticles
         blips = newBlips
         handleRound2Events()
+    }
+
+    private static func deoverlapLabels(_ items: [ReticleItem]) -> [ReticleItem] {
+        var labeled = items.filter { $0.showsLabel }.sorted { $0.point.y < $1.point.y }
+        let unlabeled = items.filter { !$0.showsLabel }
+        for i in 1..<labeled.count {
+            let prev = labeled[i - 1]
+            var current = labeled[i]
+            let minGap: CGFloat = current.compactLabel ? 22 : 34
+            if abs(current.point.x - prev.point.x) < 120 && current.point.y - prev.point.y < minGap {
+                current = ReticleItem(id: current.id, kind: current.kind, text: current.text,
+                                      point: CGPoint(x: current.point.x, y: prev.point.y + minGap),
+                                      behind: current.behind, distance: current.distance,
+                                      highlighted: current.highlighted, rssi: current.rssi,
+                                      isPhoneDevice: current.isPhoneDevice, showsLabel: current.showsLabel,
+                                      compactLabel: current.compactLabel)
+                labeled[i] = current
+            }
+        }
+        return labeled + unlabeled
     }
 
     private func handleRound2Events() {
@@ -283,6 +335,16 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
+                if let hint = model.lockedWalkHint {
+                    Text(hint)
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.red.opacity(0.8), lineWidth: 1))
+                }
                 if hudVisible {
                     collapsibleHUD
                 } else {
@@ -480,6 +542,8 @@ struct ContentView: View {
             HStack(spacing: 4) {
                 Image(systemName: "slider.horizontal.3")
                 Text("MODS")
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .font(.system(size: 12, weight: .black, design: .monospaced))
             .padding(.horizontal, 12)
@@ -646,11 +710,10 @@ struct ReticleView: View {
     @State private var pulse = false
 
     private var color: Color {
+        if item.isPhoneDevice || item.kind == .friend { return Color.red }
         switch item.kind {
         case .uwb: return Color(red: 1.0, green: 0.75, blue: 0.15)
-        case .appleBLE: return Color(red: 0.15, green: 1.0, blue: 1.0)
-        case .ble: return Color(red: 0.5, green: 1.0, blue: 0.4)
-        case .friend: return Color(red: 1.0, green: 0.3, blue: 0.85)
+        case .appleBLE, .ble, .friend: return Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.75)
         }
     }
 
@@ -686,14 +749,16 @@ struct ReticleView: View {
                         .rotationEffect(.degrees(Double(i) * 90))
                 }
             }
-            Text(item.text)
-                .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                .foregroundColor(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Color.black.opacity(0.6))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(color, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+            if item.showsLabel {
+                Text(item.text)
+                    .font(.system(size: item.compactLabel ? 9 : 10, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(item.highlighted ? 0.78 : 0.55))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(color, lineWidth: item.highlighted ? 1.6 : 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
         }
         .opacity(item.behind ? 0.7 : 1)
         .scaleEffect(item.highlighted ? 1.18 : 1.0)

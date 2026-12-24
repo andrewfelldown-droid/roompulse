@@ -3,6 +3,12 @@ import CoreBluetooth
 import Combine
 import simd
 
+struct BLEMapSample {
+    var cameraWorldPosition: SIMD3<Float>
+    var rssi: Double
+    var estimatedDistance: Float
+}
+
 /// Passive BLE scanner: listens to every advertising Bluetooth device nearby (unpaired),
 /// smooths RSSI, estimates distance, and tracks the camera heading where each device was loudest
 /// so it can be given an estimated world direction.
@@ -26,6 +32,11 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var peakCameraPosition: SIMD3<Float>? = nil
         var peakForward: SIMD3<Float>? = nil
         var manufacturerFallback: String = "BLE Device"
+        var isPhoneDevice: Bool = false
+        var isMapped: Bool = false
+        var mappedWorldPosition: SIMD3<Float>? = nil
+        var samples: [BLEMapSample] = []
+        var appleContinuityType: UInt8? = nil
     }
 
     @Published private(set) var devices: [Device] = []
@@ -154,6 +165,12 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             if let localName = localName, !localName.isEmpty { d.name = localName }
             if isApple { d.isApple = true; d.appleKind = appleKind }
             if let tx = tx { d.txPower = tx }
+            if let appleType = Self.appleContinuityType(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data) {
+                d.appleContinuityType = appleType
+            }
+            d.isPhoneDevice = Self.isPhoneDevice(name: d.name ?? localName,
+                                                 isFriend: d.isFriend || isFriend,
+                                                 appleContinuityType: d.appleContinuityType)
             d.lastSeen = now
             // Track the heading where this device is loudest (peak hold with slow decay so it can adapt).
             let decayedPeak = d.peakRSSI - 0.15
@@ -172,7 +189,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                 }
                 d.pingSequence = seq
             }
-            refineWorldPosition(&d, rssi: d.smoothedRSSI, isNewPeak: d.smoothedRSSI >= decayedPeak)
+            recordMappingSample(&d, rssi: d.smoothedRSSI)
             store[id] = d
         } else {
             var d = Device(id: id,
@@ -189,46 +206,127 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.friendCallsign = friendCallsign
             d.pingSequence = pingSeq
             d.manufacturerFallback = manufacturerFallback
-            refineWorldPosition(&d, rssi: rssi, isNewPeak: true)
+            d.appleContinuityType = Self.appleContinuityType(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
+            d.isPhoneDevice = Self.isPhoneDevice(name: localName, isFriend: isFriend, appleContinuityType: d.appleContinuityType)
+            recordMappingSample(&d, rssi: rssi)
             store[id] = d
         }
         publish()
     }
 
-    /// Places a newly seen device along the current camera heading, then pulls its
-    /// world position toward the heading where RSSI peaks as the user pans or walks.
-    private func refineWorldPosition(_ device: inout Device, rssi: Float, isNewPeak: Bool) {
-        let dist = Self.estimateDistance(rssi: rssi, txPower: device.txPower, exponent: pathLossExponent)
+    /// Records a walk sample only after the camera has moved far enough, then
+    /// trilaterates once the path has enough baseline. Never drops an unmapped
+    /// device in front of the camera on the first advertisement.
+    private func recordMappingSample(_ device: inout Device, rssi: Float) {
         let origin = SensorMath.cameraPosition(cameraTransform)
-        let forward = SensorMath.cameraForward(cameraTransform)
-        if device.worldPosition == nil || isNewPeak {
-            let candidate = origin + forward * dist
-            if let old = device.worldPosition {
-                device.worldPosition = old * 0.62 + candidate * 0.38
-            } else {
-                device.worldPosition = candidate
-            }
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return }
+        let dist = Self.estimateDistance(rssi: rssi, txPower: device.txPower, exponent: pathLossExponent)
+        if device.peakCameraPosition == nil || rssi >= device.peakRSSI - 0.4 {
             device.peakCameraPosition = origin
-            device.peakForward = forward
+            device.peakForward = SensorMath.cameraForward(cameraTransform)
             device.peakYaw = currentYaw
-        } else if let peakOrigin = device.peakCameraPosition, let peakFwd = device.peakForward {
-            let candidate = peakOrigin + peakFwd * dist
-            if let old = device.worldPosition {
-                device.worldPosition = old * 0.88 + candidate * 0.12
-            } else {
-                device.worldPosition = candidate
-            }
+        }
+        if let last = device.samples.last, simd_distance(last.cameraWorldPosition, origin) < 0.35 {
+            tryMap(&device)
+            return
+        }
+        device.samples.append(BLEMapSample(cameraWorldPosition: origin, rssi: Double(rssi), estimatedDistance: dist))
+        if device.samples.count > 28 {
+            device.samples.removeFirst(device.samples.count - 28)
+        }
+        tryMap(&device)
+    }
+
+    private func tryMap(_ device: inout Device) {
+        let positions = device.samples.map { $0.cameraWorldPosition }
+        guard positions.count >= 3 || Self.baselineSpread(positions) >= 1.0 else { return }
+        guard let peakCam = device.peakCameraPosition ?? positions.last else { return }
+        let peakSample = device.samples.max(by: { $0.rssi < $1.rssi })
+        let dist = peakSample?.estimatedDistance ?? 1.5
+        let forward = device.peakForward ?? SIMD3<Float>(0, 0, -1)
+        let seed = peakCam + forward * dist
+        if let mapped = Self.trilaterate(samples: device.samples, seed: seed) {
+            device.mappedWorldPosition = mapped
+            device.worldPosition = mapped
+            device.isMapped = true
         }
     }
 
-    /// Called from the HUD tick so positions keep refining between advertisement packets.
+    /// Called from the HUD tick so walking continues to collect samples between packets.
     func refineWorldPositions() {
         for (id, device) in store {
             var updated = device
-            refineWorldPosition(&updated, rssi: updated.smoothedRSSI, isNewPeak: false)
+            recordMappingSample(&updated, rssi: updated.smoothedRSSI)
             store[id] = updated
         }
         publish()
+    }
+
+    private static func baselineSpread(_ positions: [SIMD3<Float>]) -> Float {
+        var best: Float = 0
+        for i in 0..<positions.count {
+            for j in (i + 1)..<positions.count {
+                best = max(best, simd_distance(positions[i], positions[j]))
+            }
+        }
+        return best
+    }
+
+    /// Weighted grid search around the strongest-RSSI camera pose using ||p - cam_i|| ≈ dist_i.
+    private static func trilaterate(samples: [BLEMapSample], seed: SIMD3<Float>) -> SIMD3<Float>? {
+        guard samples.count >= 2 else { return nil }
+        var best = seed
+        var bestCost = Float.greatestFiniteMagnitude
+        let passes: [(radius: Float, step: Float)] = [(2.6, 0.28), (0.45, 0.09)]
+        for pass in passes {
+            let origin = best
+            var x = origin.x - pass.radius
+            while x <= origin.x + pass.radius {
+                var y = origin.y - pass.radius
+                while y <= origin.y + pass.radius {
+                    var z = origin.z - pass.radius
+                    while z <= origin.z + pass.radius {
+                        let p = SIMD3<Float>(x, y, z)
+                        var cost: Float = 0
+                        for s in samples {
+                            let err = simd_distance(p, s.cameraWorldPosition) - s.estimatedDistance
+                            let weight = Float(max(0.2, (s.rssi + 100.0) / 55.0))
+                            cost += weight * err * err
+                        }
+                        if cost < bestCost {
+                            bestCost = cost
+                            best = p
+                        }
+                        z += pass.step
+                    }
+                    y += pass.step
+                }
+                x += pass.step
+            }
+        }
+        return bestCost.isFinite ? best : nil
+    }
+
+    static func isPhoneDevice(name: String?, isFriend: Bool, appleContinuityType: UInt8?) -> Bool {
+        let lowered = (name ?? "").lowercased()
+        let excluded = ["tv", "bose", "soundlink", "refrigerator", "crystal uhd", "watch", "airpods"]
+        if excluded.contains(where: { lowered.contains($0) }) { return false }
+        if isFriend { return true }
+        if let type = appleContinuityType {
+            switch type {
+            case 0x10, 0x0F, 0x05, 0x0C: return true
+            default: break
+            }
+        }
+        let phoneHints = ["iphone", "phone", "pixel", "galaxy", "android"]
+        return phoneHints.contains(where: { lowered.contains($0) })
+    }
+
+    private static func appleContinuityType(_ data: Data?) -> UInt8? {
+        guard let data = data, data.count >= 3 else { return nil }
+        let bytes = [UInt8](data)
+        guard bytes[0] == 0x4C, bytes[1] == 0x00 else { return nil }
+        return bytes[2]
     }
 
     func displayName(for device: Device) -> String {
@@ -328,11 +426,13 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                                 label: displayName(for: d),
                                 distance: dist,
                                 worldYaw: d.peakYaw,
-                                worldPosition: d.worldPosition,
+                                worldPosition: d.isMapped ? d.mappedWorldPosition : nil,
                                 relativeDirection: nil,
                                 rssi: d.smoothedRSSI,
                                 lastSeen: d.lastSeen,
-                                isApple: d.isApple)
+                                isApple: d.isApple,
+                                isPhoneDevice: d.isPhoneDevice,
+                                isMapped: d.isMapped)
         }
     }
 
