@@ -8,10 +8,14 @@ final class ModMenuSettings: ObservableObject {
 
     enum D {
         static let lidarMeshEnabled = true
+        static let meshViewMode = MeshViewMode.wireframe.rawValue
+        static let meshOpacity: Float = 0.55
         static let orbLaunchSpeed: Float = 7.5
         static let orbRestitution: Float = 0.72
+        static let orbTapEnabled = false
         static let bleScanEnabled = true
-        static let bleAppleOnly = true
+        static let bleAppleOnly = false
+        static let bleFilterMode = BLEFilterMode.all.rawValue
         static let bleSmoothing: Double = 0.25
         static let blePathLossExponent: Double = 2.4
         static let beaconTxEnabled = true
@@ -44,12 +48,26 @@ final class ModMenuSettings: ObservableObject {
 
     // MARK: LiDAR & Orbs
     @Published var lidarMeshEnabled: Bool = D.lidarMeshEnabled { didSet { saveBool(lidarMeshEnabled, "lidarMeshEnabled") } }
+    @Published var meshViewMode: Int = D.meshViewMode { didSet { saveInt(meshViewMode, "meshViewMode") } }
+    @Published var meshOpacity: Float = D.meshOpacity { didSet { saveFloat(meshOpacity, "meshOpacity") } }
     @Published var orbLaunchSpeed: Float = D.orbLaunchSpeed { didSet { saveFloat(orbLaunchSpeed, "orbLaunchSpeed") } }
     @Published var orbRestitution: Float = D.orbRestitution { didSet { saveFloat(orbRestitution, "orbRestitution") } }
+    @Published var orbTapEnabled: Bool = D.orbTapEnabled { didSet { saveBool(orbTapEnabled, "orbTapEnabled") } }
 
     // MARK: Passive BLE
     @Published var bleScanEnabled: Bool = D.bleScanEnabled { didSet { saveBool(bleScanEnabled, "bleScanEnabled") } }
     @Published var bleAppleOnly: Bool = D.bleAppleOnly { didSet { saveBool(bleAppleOnly, "bleAppleOnly") } }
+    @Published var bleFilterMode: Int = D.bleFilterMode { didSet { saveInt(bleFilterMode, "bleFilterMode") } }
+
+    var meshView: MeshViewMode {
+        get { MeshViewMode(rawValue: meshViewMode) ?? .wireframe }
+        set { meshViewMode = newValue.rawValue }
+    }
+
+    var bleFilter: BLEFilterMode {
+        get { BLEFilterMode(rawValue: bleFilterMode) ?? .all }
+        set { bleFilterMode = newValue.rawValue }
+    }
     @Published var bleSmoothing: Double = D.bleSmoothing { didSet { saveDouble(bleSmoothing, "bleSmoothing") } }
     @Published var blePathLossExponent: Double = D.blePathLossExponent { didSet { saveDouble(blePathLossExponent, "blePathLossExponent") } }
 
@@ -94,10 +112,15 @@ final class ModMenuSettings: ObservableObject {
 
     private func load() {
         lidarMeshEnabled = loadBool("lidarMeshEnabled", D.lidarMeshEnabled)
+        meshViewMode = min(max(loadInt("meshViewMode", D.meshViewMode), 0), 3)
+        meshOpacity = clampF(loadFloat("meshOpacity", D.meshOpacity), 0.08, 1.0)
         orbLaunchSpeed = clampF(loadFloat("orbLaunchSpeed", D.orbLaunchSpeed), 2.0, 16.0)
         orbRestitution = clampF(loadFloat("orbRestitution", D.orbRestitution), 0.1, 1.0)
+        orbTapEnabled = loadBool("orbTapEnabled", D.orbTapEnabled)
         bleScanEnabled = loadBool("bleScanEnabled", D.bleScanEnabled)
         bleAppleOnly = loadBool("bleAppleOnly", D.bleAppleOnly)
+        // New installs and upgrades default to All so nearby BLE devices show immediately.
+        bleFilterMode = min(max(loadInt("bleFilterMode", D.bleFilterMode), 0), 2)
         bleSmoothing = clampD(loadDouble("bleSmoothing", D.bleSmoothing), 0.05, 0.90)
         blePathLossExponent = clampD(loadDouble("blePathLossExponent", D.blePathLossExponent), 1.6, 4.0)
         beaconTxEnabled = loadBool("beaconTxEnabled", D.beaconTxEnabled)
@@ -123,10 +146,14 @@ final class ModMenuSettings: ObservableObject {
     /// Restore every toggle and slider to its default and persist.
     func resetToDefaults() {
         lidarMeshEnabled = D.lidarMeshEnabled
+        meshViewMode = D.meshViewMode
+        meshOpacity = D.meshOpacity
         orbLaunchSpeed = D.orbLaunchSpeed
         orbRestitution = D.orbRestitution
+        orbTapEnabled = D.orbTapEnabled
         bleScanEnabled = D.bleScanEnabled
         bleAppleOnly = D.bleAppleOnly
+        bleFilterMode = D.bleFilterMode
         bleSmoothing = D.bleSmoothing
         blePathLossExponent = D.blePathLossExponent
         beaconTxEnabled = D.beaconTxEnabled

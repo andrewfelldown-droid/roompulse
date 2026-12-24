@@ -10,6 +10,8 @@ struct ReticleItem: Identifiable {
     let point: CGPoint
     let behind: Bool
     let distance: Float
+    let highlighted: Bool
+    let rssi: Float?
 }
 
 final class AppModel: ObservableObject {
@@ -39,6 +41,7 @@ final class AppModel: ObservableObject {
     @Published var reticles: [ReticleItem] = []
     @Published var blips: [RadarBlip] = []
     @Published var targets: [SensorTarget] = []
+    @Published var lockedTargetID: String? = nil
 
     private var started = false
 
@@ -46,6 +49,7 @@ final class AppModel: ObservableObject {
         ar.onFrame = { [weak self] t in
             guard let self = self else { return }
             self.ble.currentYaw = SensorMath.cameraYaw(t)
+            self.ble.cameraTransform = t
             self.uwb.cameraTransform = t
         }
         rf.attach(ar: ar)
@@ -65,12 +69,15 @@ final class AppModel: ObservableObject {
     func applySettings() {
         let s = settings
         if ar.meshVisible != s.lidarMeshEnabled { ar.meshVisible = s.lidarMeshEnabled }
+        if ar.meshViewMode != s.meshView { ar.setMeshViewMode(s.meshView) }
+        ar.setMeshOpacity(s.meshOpacity)
+        ar.orbTapEnabled = s.orbTapEnabled
         ar.orbLaunchSpeed = s.orbLaunchSpeed
         ar.orbRestitution = s.orbRestitution
         ar.setRFCloudOpacity(s.rfCloudOpacity)
 
         if ble.enabled != s.bleScanEnabled { ble.enabled = s.bleScanEnabled }
-        if ble.appleOnly != s.bleAppleOnly { ble.appleOnly = s.bleAppleOnly }
+        if ble.filterMode != s.bleFilter { ble.filterMode = s.bleFilter }
         ble.smoothingAlpha = Float(s.bleSmoothing)
         ble.pathLossExponent = Float(s.blePathLossExponent)
 
@@ -127,13 +134,20 @@ final class AppModel: ObservableObject {
     }
 
     /// Called by the HUD refresh timer (~15 Hz) to recompute projected reticles and radar blips.
+    func lockTarget(_ id: String?) {
+        lockedTargetID = id
+    }
+
     func refreshOverlays() {
+        if bleOn { ble.refineWorldPositions() }
         let ts = allTargets()
         targets = ts
         let cam = ar.cameraTransform
         var newReticles: [ReticleItem] = []
         var newBlips: [RadarBlip] = []
+        var bleMarkers: [BLEMarkerSnapshot] = []
         let viewBounds = ar.arView.bounds
+        let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
 
         for t in ts {
             // Radar bearing
@@ -156,6 +170,14 @@ final class AppModel: ObservableObject {
                 pt.x = min(max(pt.x, 40), viewBounds.width - 40)
                 pt.y = min(max(pt.y, 120), viewBounds.height - 160)
             }
+            let dx = Double(proj.point.x - center.x)
+            let dy = Double(proj.point.y - center.y)
+            let aimed = !proj.behind && hypot(dx, dy) < 78
+            let locked = lockedTargetID == t.id
+            let highlighted = aimed || locked
+            if t.kind != .uwb {
+                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted))
+            }
             let tag: String
             switch t.kind {
             case .uwb: tag = "UWB LOCK"
@@ -164,9 +186,15 @@ final class AppModel: ObservableObject {
             case .friend: tag = "RP FRIEND"
             }
             let name = t.kind == .uwb ? "" : " \(t.label)"
-            let text = "\(tag)\(name) · " + String(format: "%.2fm", t.distance) + (proj.behind ? " ◂ BEHIND" : "")
-            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance))
+            var text = "\(tag)\(name) · " + String(format: "%.2fm", t.distance)
+            if highlighted, let rssi = t.rssi {
+                text += String(format: " · %.0f dBm", rssi)
+            }
+            if proj.behind { text += " ◂ BEHIND" }
+            if locked { text = "LOCK · " + text }
+            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi))
         }
+        ar.syncBLEMarkers(bleOn ? bleMarkers : [])
         // Magnetic anomaly markers projected as overlay labels too (they are visible 3D objects on the wall).
         reticles = newReticles
         blips = newBlips
@@ -223,12 +251,17 @@ struct ContentView: View {
     @State private var showCallsignEditor = false
     @State private var callsignDraft = ""
     @State private var showModMenu = false
+    @State private var hudVisible = true
+    @State private var showDevices = false
     private let refresh = Timer.publish(every: 1.0 / 15.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
         ZStack {
             ARViewport(manager: model.ar)
                 .ignoresSafeArea()
+
+            AimCrosshair()
+                .allowsHitTesting(false)
 
             // Through-wall reticles overlay (drawn above AR so LiDAR occlusion never hides them)
             ForEach(model.reticles) { r in
@@ -243,21 +276,35 @@ struct ContentView: View {
                     .ignoresSafeArea()
             }
 
-            VStack(spacing: 8) {
-                topBar
-                FusionBarView(model: model, showCallsignEditor: $showCallsignEditor)
-                Spacer()
-                HStack(alignment: .bottom) {
-                    HeartbeatSensorView(blips: model.blips, soundEnabled: true, expanded: $heartbeatExpanded,
-                                        maxRangeMeters: model.settings.radarMaxRangeM,
-                                        sweepSpeed: model.settings.radarSweepSpeed)
+            if hudVisible {
+                VStack(spacing: 8) {
+                    topBar
+                    FusionBarView(model: model, showCallsignEditor: $showCallsignEditor)
                     Spacer()
-                    telemetryCard
+                    HStack(alignment: .bottom) {
+                        HeartbeatSensorView(blips: model.blips, soundEnabled: true, expanded: $heartbeatExpanded,
+                                            maxRangeMeters: model.settings.radarMaxRangeM,
+                                            sweepSpeed: model.settings.radarSweepSpeed)
+                        Spacer()
+                        telemetryCard
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 12)
+            } else {
+                VStack {
+                    HStack {
+                        hudToggleButton
+                        Spacer()
+                        devicesButton
+                    }
+                    viewModeBar
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
 
             if showModMenu {
                 Color.black.opacity(0.35)
@@ -292,6 +339,62 @@ struct ContentView: View {
         .onChange(of: showCallsignEditor) { _, showing in
             if showing { callsignDraft = model.beacon.callsign }
         }
+        .sheet(isPresented: $showDevices) {
+            BLEDevicesView(
+                devices: model.ble.visibleDevices(),
+                nameFor: { model.ble.displayName(for: $0) },
+                lockedID: model.lockedTargetID,
+                onSelect: { device in
+                    model.lockTarget("ble-" + device.id.uuidString)
+                    showDevices = false
+                },
+                onClose: { showDevices = false }
+            )
+        }
+    }
+
+    private var hudToggleButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { hudVisible.toggle() }
+        } label: {
+            Text(hudVisible ? "HIDE HUD" : "SHOW HUD")
+                .font(.system(size: 11, weight: .black, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color.black.opacity(0.62))
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var devicesButton: some View {
+        Button {
+            showDevices = true
+        } label: {
+            Text("DEVICES \(model.ble.visibleDevices().count)")
+                .font(.system(size: 11, weight: .black, design: .monospaced))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(Color(red: 0.2, green: 1.0, blue: 0.9).opacity(0.9))
+                .foregroundColor(.black)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var viewModeBar: some View {
+        HStack(spacing: 8) {
+            ForEach(MeshViewMode.allCases) { mode in
+                ToggleChip(title: mode.title, isOn: model.settings.meshView == mode) {
+                    model.settings.meshView = mode
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.black.opacity(0.45))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
     // MARK: - Top bar
@@ -319,6 +422,7 @@ struct ContentView: View {
     private var topBar: some View {
         VStack(spacing: 6) {
             HStack {
+                hudToggleButton
                 Text("ROOMPULSE")
                     .font(.system(size: 14, weight: .black, design: .monospaced))
                     .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
@@ -326,6 +430,7 @@ struct ContentView: View {
                 Text(model.ar.trackingText.uppercased())
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundColor(.white.opacity(0.8))
+                devicesButton
                 modsButton
             }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -334,11 +439,14 @@ struct ContentView: View {
                     ToggleChip(title: "LiDAR Mesh", isOn: model.settings.lidarMeshEnabled) {
                         model.settings.lidarMeshEnabled.toggle()
                     }
-                    ToggleChip(title: "BLE Phones", isOn: model.settings.bleScanEnabled) {
+                    ToggleChip(title: model.settings.meshView.chipTitle, isOn: model.settings.lidarMeshEnabled) {
+                        model.settings.meshView = model.settings.meshView.next()
+                    }
+                    ToggleChip(title: "BLE Scan", isOn: model.settings.bleScanEnabled) {
                         model.settings.bleScanEnabled.toggle()
                     }
-                    ToggleChip(title: model.settings.bleAppleOnly ? "Filter: Apple" : "Filter: All BLE", isOn: model.settings.bleAppleOnly) {
-                        model.settings.bleAppleOnly.toggle()
+                    ToggleChip(title: model.settings.bleFilter.chipTitle, isOn: model.settings.bleFilter != .all) {
+                        model.settings.bleFilter = model.settings.bleFilter.next()
                     }
                     ToggleChip(title: "UWB Lock", isOn: model.settings.uwbEnabled) {
                         model.settings.uwbEnabled.toggle()
@@ -356,7 +464,7 @@ struct ContentView: View {
                     }
                 }
             }
-            Text("Tap anywhere to launch a neon orb")
+            Text(model.settings.orbTapEnabled ? "Tap anywhere to launch a neon orb" : "Aim at a device to light up its name")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundColor(.white.opacity(0.6))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -375,8 +483,8 @@ struct ContentView: View {
             Text("TELEMETRY")
                 .font(.system(size: 10, weight: .black, design: .monospaced))
                 .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
-            line("MESH", model.ar.meshModeText)
-            line("BLE", "\(model.ble.bluetoothStateText) · \(model.ble.devices.count) dev")
+            line("MESH", model.ar.meshModeText + " · \(model.ar.persistedMeshCount) chunks")
+            line("BLE", "\(model.ble.bluetoothStateText) · \(model.ble.visibleDevices().count) dev")
             line("UWB", model.uwb.statusText)
             line("TARGETS", "\(ts.count)")
             if let n = nearest {
@@ -442,6 +550,22 @@ struct ToggleChip: View {
     }
 }
 
+struct AimCrosshair: View {
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.white.opacity(0.85))
+                .frame(width: 18, height: 1.5)
+            Rectangle()
+                .fill(Color.white.opacity(0.85))
+                .frame(width: 1.5, height: 18)
+            Circle()
+                .stroke(Color.white.opacity(0.55), lineWidth: 1)
+                .frame(width: 28, height: 28)
+        }
+    }
+}
+
 /// X-ray through-wall glowing reticle + pulse ring.
 struct ReticleView: View {
     let item: ReticleItem
@@ -498,6 +622,8 @@ struct ReticleView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 4))
         }
         .opacity(item.behind ? 0.7 : 1)
+        .scaleEffect(item.highlighted ? 1.18 : 1.0)
+        .shadow(color: item.highlighted ? color : .clear, radius: item.highlighted ? 16 : 0)
         .onAppear {
             withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { pulse = true }
         }
