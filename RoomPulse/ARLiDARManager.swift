@@ -1,0 +1,386 @@
+import Foundation
+import UIKit
+import ARKit
+import RealityKit
+import Combine
+import simd
+
+/// Owns the RealityKit ARView: LiDAR scene reconstruction, neon mesh visualization,
+/// physics orbs that bounce off real surfaces, and world positions for through-wall beacons.
+final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
+
+    @Published private(set) var meshModeText: String = "Starting AR"
+    @Published private(set) var trackingText: String = "Initializing"
+    @Published private(set) var orbCount: Int = 0
+    @Published private(set) var centerWallDistance: Float? = nil
+    @Published private(set) var centerWallWorldPosition: SIMD3<Float>? = nil
+    @Published private(set) var markerCount: Int = 0
+    private var lastCenterRayTime: TimeInterval = 0
+    private var markers: [ModelEntity] = []
+    private let maxMarkers = 30
+    private var lastAutoMarkerTime = Date.distantPast
+    private var lastAutoMarkerPosition: SIMD3<Float>? = nil
+
+    // Round 3: 3D RF heatmap clouds.
+    @Published private(set) var rfCloudCount: Int = 0
+    private var rfClouds: [ModelEntity] = []
+    /// Round 4: each cloud's base color, kept so the opacity slider can restyle live clouds.
+    private var rfCloudColors: [UIColor] = []
+    /// Round 4 mod settings.
+    var orbLaunchSpeed: Float = 7.5
+    var orbRestitution: Float = 0.72
+    private(set) var rfCloudOpacity: Float = 0.38
+    private let maxRFClouds = 120
+
+    @Published var meshVisible: Bool = true {
+        didSet { applyMeshVisibility() }
+    }
+
+    let arView: ARView
+    private let orbAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    private var orbs: [ModelEntity] = []
+    private let maxOrbs = 24
+
+    /// Latest camera transform (world). Updated every AR frame on the main thread.
+    private(set) var cameraTransform: simd_float4x4 = matrix_identity_float4x4
+    var onFrame: ((simd_float4x4) -> Void)?
+
+    override init() {
+        arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
+        super.init()
+        arView.session.delegate = self
+        arView.session.delegateQueue = .main
+        arView.scene.addAnchor(orbAnchor)
+        arView.renderOptions.insert(.disableMotionBlur)
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        arView.addGestureRecognizer(tap)
+    }
+
+    // MARK: - Session
+
+    func start() {
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.planeDetection = [.horizontal, .vertical]
+        config.environmentTexturing = .automatic
+
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+            meshModeText = "LiDAR mesh + classification"
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+            meshModeText = "LiDAR mesh"
+        } else {
+            meshModeText = "No LiDAR: plane detection"
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
+        arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+
+        var opts: ARView.Environment.SceneUnderstanding.Options = []
+        opts.insert(.occlusion)
+        opts.insert(.physics)
+        opts.insert(.receivesLighting)
+        opts.insert(.collision)
+        arView.environment.sceneUnderstanding.options = opts
+        applyMeshVisibility()
+    }
+
+    func pause() {
+        arView.session.pause()
+    }
+
+    private func setTracking(_ text: String) {
+        if trackingText != text { trackingText = text }
+    }
+
+    private func applyMeshVisibility() {
+        if meshVisible {
+            arView.debugOptions.insert(.showSceneUnderstanding)
+        } else {
+            arView.debugOptions.remove(.showSceneUnderstanding)
+        }
+    }
+
+    // MARK: - ARSessionDelegate
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        cameraTransform = frame.camera.transform
+        onFrame?(cameraTransform)
+        if frame.timestamp - lastCenterRayTime >= 0.1 {
+            lastCenterRayTime = frame.timestamp
+            updateCenterRaycast()
+        }
+        switch frame.camera.trackingState {
+        case .normal: setTracking("Tracking")
+        case .notAvailable: setTracking("Not tracking")
+        case .limited(let reason):
+            switch reason {
+            case .initializing: setTracking("Initializing")
+            case .excessiveMotion: setTracking("Move slower")
+            case .insufficientFeatures: setTracking("Low features")
+            case .relocalizing: setTracking("Relocalizing")
+            @unknown default: trackingText = "Limited"
+            }
+        }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        trackingText = "AR error"
+    }
+
+    func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
+        // Required to be false when this ARSession is shared with NearbyInteraction camera assistance.
+        return false
+    }
+
+    func sessionWasInterrupted(_ session: ARSession) {
+        trackingText = "Interrupted"
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        start()
+    }
+
+    // MARK: - Physics orbs
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        launchOrb()
+    }
+
+    func launchOrb() {
+        let cam = cameraTransform
+        let origin = SensorMath.cameraPosition(cam)
+        let forward = simd_normalize(SIMD3<Float>(-cam.columns.2.x, -cam.columns.2.y, -cam.columns.2.z))
+
+        let radius: Float = 0.05
+        let mesh = MeshResource.generateSphere(radius: radius)
+        let palette: [UIColor] = [
+            UIColor(red: 0.1, green: 1.0, blue: 0.9, alpha: 1),
+            UIColor(red: 1.0, green: 0.2, blue: 0.9, alpha: 1),
+            UIColor(red: 0.6, green: 1.0, blue: 0.2, alpha: 1),
+            UIColor(red: 1.0, green: 0.75, blue: 0.1, alpha: 1)
+        ]
+        let color = palette[orbs.count % palette.count]
+        let material = UnlitMaterial(color: color)
+        let orb = ModelEntity(mesh: mesh, materials: [material])
+        orb.name = "rp-orb"
+
+        let shape = ShapeResource.generateSphere(radius: radius)
+        let physicsMaterial = PhysicsMaterialResource.generate(friction: 0.4, restitution: orbRestitution)
+        orb.generateCollisionShapes(recursive: false)
+        orb.physicsBody = PhysicsBodyComponent(shapes: [shape], mass: 0.15, material: physicsMaterial, mode: .dynamic)
+        if var body = orb.physicsBody {
+            body.linearDamping = 0.05
+            orb.physicsBody = body
+        }
+
+        orb.position = origin + forward * 0.25
+        orbAnchor.addChild(orb)
+        // Orb mass is 0.15 kg, so impulse = mass * launch speed (m/s) from the mod menu.
+        orb.applyLinearImpulse(forward * (0.15 * orbLaunchSpeed), relativeTo: nil)
+
+        orbs.append(orb)
+        if orbs.count > maxOrbs {
+            let old = orbs.removeFirst()
+            old.removeFromParent()
+        }
+        orbCount = orbs.count
+    }
+
+    func clearOrbs() {
+        for o in orbs { o.removeFromParent() }
+        orbs.removeAll()
+        orbCount = 0
+        clearMarkers()
+        clearRFClouds()
+    }
+
+    // MARK: - Round 3: 3D RF heatmap clouds
+
+    /// Drops a translucent glowing RF cloud sphere at a world position.
+    /// Radius 0.16...0.28 m scaled by intensity; color by band:
+    /// weak (< 0.33) deep blue, medium (0.33...0.66) cyan/neon green, strong (> 0.66) orange/magenta.
+    /// Capped at 120 clouds; the oldest is recycled first.
+    func placeRFCloud(at position: SIMD3<Float>, intensity: Float) {
+        let t = min(max(intensity, 0), 1)
+        let radius: Float = 0.16 + 0.12 * t
+        let base: UIColor
+        if t < 0.33 {
+            base = UIColor(red: 0.08, green: 0.18, blue: 0.85, alpha: 1)   // cool deep blue
+        } else if t <= 0.66 {
+            base = UIColor(red: 0.10, green: 0.95, blue: 0.70, alpha: 1)   // electric cyan / neon green
+        } else {
+            base = UIColor(red: 1.00, green: 0.30, blue: 0.60, alpha: 1)   // hot orange / magenta
+        }
+        var core = UnlitMaterial(color: base.withAlphaComponent(CGFloat(rfCloudOpacity)))
+        core.blending = .transparent(opacity: .init(floatLiteral: rfCloudOpacity))
+        let cloud = ModelEntity(mesh: MeshResource.generateSphere(radius: radius), materials: [core])
+        cloud.name = "rp-rf"
+        cloud.position = position
+
+        // Soft outer halo for the glow look.
+        let haloAlpha = rfCloudOpacity * 0.37
+        var halo = UnlitMaterial(color: base.withAlphaComponent(CGFloat(haloAlpha)))
+        halo.blending = .transparent(opacity: .init(floatLiteral: haloAlpha))
+        let glow = ModelEntity(mesh: MeshResource.generateSphere(radius: radius * 1.35), materials: [halo])
+        glow.name = "rp-rf"
+        cloud.addChild(glow)
+
+        orbAnchor.addChild(cloud)
+        rfClouds.append(cloud)
+        rfCloudColors.append(base)
+        if rfClouds.count > maxRFClouds {
+            rfClouds.removeFirst().removeFromParent()
+            rfCloudColors.removeFirst()
+        }
+        rfCloudCount = rfClouds.count
+    }
+
+    func clearRFClouds() {
+        for c in rfClouds { c.removeFromParent() }
+        rfClouds.removeAll()
+        rfCloudColors.removeAll()
+        rfCloudCount = 0
+    }
+
+    /// Round 4: apply a new cloud opacity to every existing RF cloud (core + halo).
+    func setRFCloudOpacity(_ opacity: Float) {
+        let o = min(max(opacity, 0.05), 1.0)
+        guard abs(o - rfCloudOpacity) > 0.001 else { return }
+        rfCloudOpacity = o
+        for (i, cloud) in rfClouds.enumerated() where i < rfCloudColors.count {
+            let base = rfCloudColors[i]
+            var core = UnlitMaterial(color: base.withAlphaComponent(CGFloat(o)))
+            core.blending = .transparent(opacity: .init(floatLiteral: o))
+            cloud.model?.materials = [core]
+            if let glow = cloud.children.first as? ModelEntity {
+                let h = o * 0.37
+                var halo = UnlitMaterial(color: base.withAlphaComponent(CGFloat(h)))
+                halo.blending = .transparent(opacity: .init(floatLiteral: h))
+                glow.model?.materials = [halo]
+            }
+        }
+    }
+
+    // MARK: - Center-screen LiDAR raycast (~10 Hz)
+
+    /// Casts a ray from the camera straight ahead into the scene (LiDAR mesh collision + orbs)
+    /// and falls back to ARKit plane raycasts. Returns the nearest hit on real-world geometry.
+    func centerRayHit() -> (position: SIMD3<Float>, distance: Float)? {
+        let cam = cameraTransform
+        let origin = SensorMath.cameraPosition(cam)
+        let forward = simd_normalize(SIMD3<Float>(-cam.columns.2.x, -cam.columns.2.y, -cam.columns.2.z))
+
+        let hits = arView.scene.raycast(origin: origin + forward * 0.05,
+                                        direction: forward,
+                                        length: 15,
+                                        query: .all,
+                                        mask: .all,
+                                        relativeTo: nil)
+        for h in hits {
+            // Ignore our own orbs / markers.
+            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" { continue }
+            let d = simd_distance(h.position, origin)
+            if d > 0.1 { return (h.position, d) }
+        }
+
+        // Fallback: ARKit raycast from the screen center against estimated / detected planes.
+        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+        if center != .zero {
+            let results = arView.raycast(from: center, allowing: .estimatedPlane, alignment: .any)
+            if let r = results.first {
+                let p = SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
+                let d = simd_distance(p, origin)
+                if d > 0.1 { return (p, d) }
+            }
+        }
+        return nil
+    }
+
+    private func updateCenterRaycast() {
+        if let hit = centerRayHit() {
+            if centerWallDistance == nil || abs((centerWallDistance ?? 0) - hit.distance) > 0.01 {
+                centerWallDistance = hit.distance
+            }
+            centerWallWorldPosition = hit.position
+        } else {
+            if centerWallDistance != nil { centerWallDistance = nil }
+            centerWallWorldPosition = nil
+        }
+    }
+
+    // MARK: - Magnetic anomaly markers
+
+    /// Drops a glowing orange marker on the wall at the center-ray hit point.
+    /// Throttled (min 1.5 s and 0.4 m between auto markers) and capped at 30.
+    @discardableResult
+    func dropMagneticMarker(automatic: Bool) -> Bool {
+        guard let hit = centerRayHit() else { return false }
+        if automatic {
+            if Date().timeIntervalSince(lastAutoMarkerTime) < 1.5 { return false }
+            if let last = lastAutoMarkerPosition, simd_distance(last, hit.position) < 0.4 { return false }
+        }
+        let cam = cameraTransform
+        let origin = SensorMath.cameraPosition(cam)
+        let toCam = simd_normalize(origin - hit.position)
+
+        let marker = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.06),
+                                 materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.5, blue: 0.05, alpha: 1))])
+        marker.name = "rp-marker"
+        marker.position = hit.position + toCam * 0.03
+        let ring = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.1),
+                               materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.65, blue: 0.1, alpha: 0.35))])
+        ring.name = "rp-marker"
+        marker.addChild(ring)
+        orbAnchor.addChild(marker)
+        markers.append(marker)
+        if markers.count > maxMarkers {
+            markers.removeFirst().removeFromParent()
+        }
+        markerCount = markers.count
+        if automatic {
+            lastAutoMarkerTime = Date()
+            lastAutoMarkerPosition = hit.position
+        }
+        return true
+    }
+
+    func clearMarkers() {
+        for m in markers { m.removeFromParent() }
+        markers.removeAll()
+        markerCount = 0
+        lastAutoMarkerPosition = nil
+    }
+
+    // MARK: - Projection helpers
+
+    /// World position of a target. Uses exact UWB world position when available, otherwise
+    /// places the BLE estimate along its peak-RSSI heading from the current camera position.
+    func worldPosition(for target: SensorTarget) -> SIMD3<Float>? {
+        if let p = target.worldPosition { return p }
+        guard let yaw = target.worldYaw else { return nil }
+        let cam = cameraTransform
+        let origin = SensorMath.cameraPosition(cam)
+        return origin + SensorMath.direction(forYaw: yaw) * target.distance
+    }
+
+    /// Projects a world point to view coordinates. If the point is behind the camera, returns
+    /// an edge hint instead (behind = true) so the HUD can still point toward it.
+    func project(_ world: SIMD3<Float>) -> (point: CGPoint, behind: Bool)? {
+        let cam = cameraTransform
+        let inv = simd_inverse(cam)
+        let local = inv * SIMD4<Float>(world.x, world.y, world.z, 1)
+        let behind = local.z > 0 // ARKit camera looks down -Z
+        if !behind, let p = arView.project(world) {
+            return (p, false)
+        }
+        // Behind: map lateral offset to left/right screen edge.
+        let size = arView.bounds.size
+        let x: CGFloat = local.x >= 0 ? size.width - 36 : 36
+        let y = size.height * 0.5
+        return (CGPoint(x: x, y: y), true)
+    }
+}

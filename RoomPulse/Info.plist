@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>RoomPulse</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arkit</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+	</array>
+	<key>UIStatusBarHidden</key>
+	<true/>
+	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<false/>
+	<key>NSCameraUsageDescription</key>
+	<string>RoomPulse uses the camera to show your room in AR and to place LiDAR scans and through-wall markers.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>RoomPulse passively scans nearby Bluetooth devices to estimate where phones and other devices are.</string>
+	<key>NSNearbyInteractionUsageDescription</key>
+	<string>RoomPulse uses Ultra Wideband to precisely locate another iPhone running RoomPulse.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>RoomPulse uses the local network to find another iPhone running RoomPulse nearby.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_roompulse-uwb._tcp</string>
+		<string>_roompulse-uwb._udp</string>
+	</array>
+	<key>NSMotionUsageDescription</key>
+	<string>RoomPulse uses motion sensors for the magnetometer and barometer to detect magnetic anomalies and altitude changes.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>RoomPulse uses the microphone to listen for echoes of its sonar chirp.</string>
+</dict>
+</plist>

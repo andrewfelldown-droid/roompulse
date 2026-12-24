@@ -1,0 +1,173 @@
+import Foundation
+import Combine
+
+/// Round 4: Tactical Mod Menu settings.
+/// Single source of truth for every ON/OFF toggle and strength/sensitivity slider.
+/// Every value is persisted in UserDefaults and applied live by AppModel.
+final class ModMenuSettings: ObservableObject {
+
+    enum D {
+        static let lidarMeshEnabled = true
+        static let orbLaunchSpeed: Float = 7.5
+        static let orbRestitution: Float = 0.72
+        static let bleScanEnabled = true
+        static let bleAppleOnly = true
+        static let bleSmoothing: Double = 0.25
+        static let blePathLossExponent: Double = 2.4
+        static let beaconTxEnabled = true
+        static let pingBurstCount = 3
+        static let uwbEnabled = true
+        static let sonarEnabled = false
+        static let sonarChirpGain: Float = 0.55
+        static let sonarSensitivity: Float = 1.0
+        static let magnetometerEnabled = true
+        static let autoPinMagMarkers = true
+        static let magAnomalyThresholdUT: Double = 25.0
+        static let barometerEnabled = true
+        static let baroSpikeThresholdKPa: Double = 0.02
+        static let rfHeatmapEnabled = false
+        static let rfCloudOpacity: Float = 0.35
+        static let rfCloudSpacingMeters: Float = 0.35
+        static let fusionLidarWeight: Double = 0.80
+        static let fusionAgreementWindowM: Double = 0.35
+        static let radarMaxRangeM: Double = 12.0
+        static let radarSweepSpeed: Double = 1.0
+    }
+
+    private enum K {
+        static let prefix = "roompulse.mods."
+        static func key(_ n: String) -> String { prefix + n }
+    }
+
+    private let ud = UserDefaults.standard
+    private var loading = true
+
+    // MARK: LiDAR & Orbs
+    @Published var lidarMeshEnabled: Bool = D.lidarMeshEnabled { didSet { saveBool(lidarMeshEnabled, "lidarMeshEnabled") } }
+    @Published var orbLaunchSpeed: Float = D.orbLaunchSpeed { didSet { saveFloat(orbLaunchSpeed, "orbLaunchSpeed") } }
+    @Published var orbRestitution: Float = D.orbRestitution { didSet { saveFloat(orbRestitution, "orbRestitution") } }
+
+    // MARK: Passive BLE
+    @Published var bleScanEnabled: Bool = D.bleScanEnabled { didSet { saveBool(bleScanEnabled, "bleScanEnabled") } }
+    @Published var bleAppleOnly: Bool = D.bleAppleOnly { didSet { saveBool(bleAppleOnly, "bleAppleOnly") } }
+    @Published var bleSmoothing: Double = D.bleSmoothing { didSet { saveDouble(bleSmoothing, "bleSmoothing") } }
+    @Published var blePathLossExponent: Double = D.blePathLossExponent { didSet { saveDouble(blePathLossExponent, "blePathLossExponent") } }
+
+    // MARK: Friend Beacon
+    @Published var beaconTxEnabled: Bool = D.beaconTxEnabled { didSet { saveBool(beaconTxEnabled, "beaconTxEnabled") } }
+    @Published var pingBurstCount: Int = D.pingBurstCount { didSet { saveInt(pingBurstCount, "pingBurstCount") } }
+
+    // MARK: UWB
+    @Published var uwbEnabled: Bool = D.uwbEnabled { didSet { saveBool(uwbEnabled, "uwbEnabled") } }
+
+    // MARK: Sonar
+    @Published var sonarEnabled: Bool = D.sonarEnabled { didSet { saveBool(sonarEnabled, "sonarEnabled") } }
+    @Published var sonarChirpGain: Float = D.sonarChirpGain { didSet { saveFloat(sonarChirpGain, "sonarChirpGain") } }
+    @Published var sonarSensitivity: Float = D.sonarSensitivity { didSet { saveFloat(sonarSensitivity, "sonarSensitivity") } }
+
+    // MARK: Magnetometer
+    @Published var magnetometerEnabled: Bool = D.magnetometerEnabled { didSet { saveBool(magnetometerEnabled, "magnetometerEnabled") } }
+    @Published var autoPinMagMarkers: Bool = D.autoPinMagMarkers { didSet { saveBool(autoPinMagMarkers, "autoPinMagMarkers") } }
+    @Published var magAnomalyThresholdUT: Double = D.magAnomalyThresholdUT { didSet { saveDouble(magAnomalyThresholdUT, "magAnomalyThresholdUT") } }
+
+    // MARK: Barometer
+    @Published var barometerEnabled: Bool = D.barometerEnabled { didSet { saveBool(barometerEnabled, "barometerEnabled") } }
+    @Published var baroSpikeThresholdKPa: Double = D.baroSpikeThresholdKPa { didSet { saveDouble(baroSpikeThresholdKPa, "baroSpikeThresholdKPa") } }
+
+    // MARK: RF Heatmap
+    @Published var rfHeatmapEnabled: Bool = D.rfHeatmapEnabled { didSet { saveBool(rfHeatmapEnabled, "rfHeatmapEnabled") } }
+    @Published var rfCloudOpacity: Float = D.rfCloudOpacity { didSet { saveFloat(rfCloudOpacity, "rfCloudOpacity") } }
+    @Published var rfCloudSpacingMeters: Float = D.rfCloudSpacingMeters { didSet { saveFloat(rfCloudSpacingMeters, "rfCloudSpacingMeters") } }
+
+    // MARK: Fusion & Heartbeat
+    @Published var fusionLidarWeight: Double = D.fusionLidarWeight { didSet { saveDouble(fusionLidarWeight, "fusionLidarWeight") } }
+    @Published var fusionAgreementWindowM: Double = D.fusionAgreementWindowM { didSet { saveDouble(fusionAgreementWindowM, "fusionAgreementWindowM") } }
+    @Published var radarMaxRangeM: Double = D.radarMaxRangeM { didSet { saveDouble(radarMaxRangeM, "radarMaxRangeM") } }
+    @Published var radarSweepSpeed: Double = D.radarSweepSpeed { didSet { saveDouble(radarSweepSpeed, "radarSweepSpeed") } }
+
+    init() {
+        load()
+        loading = false
+    }
+
+    // MARK: - Persistence
+
+    private func load() {
+        lidarMeshEnabled = loadBool("lidarMeshEnabled", D.lidarMeshEnabled)
+        orbLaunchSpeed = clampF(loadFloat("orbLaunchSpeed", D.orbLaunchSpeed), 2.0, 16.0)
+        orbRestitution = clampF(loadFloat("orbRestitution", D.orbRestitution), 0.1, 1.0)
+        bleScanEnabled = loadBool("bleScanEnabled", D.bleScanEnabled)
+        bleAppleOnly = loadBool("bleAppleOnly", D.bleAppleOnly)
+        bleSmoothing = clampD(loadDouble("bleSmoothing", D.bleSmoothing), 0.05, 0.90)
+        blePathLossExponent = clampD(loadDouble("blePathLossExponent", D.blePathLossExponent), 1.6, 4.0)
+        beaconTxEnabled = loadBool("beaconTxEnabled", D.beaconTxEnabled)
+        pingBurstCount = min(max(loadInt("pingBurstCount", D.pingBurstCount), 1), 6)
+        uwbEnabled = loadBool("uwbEnabled", D.uwbEnabled)
+        sonarEnabled = loadBool("sonarEnabled", D.sonarEnabled)
+        sonarChirpGain = clampF(loadFloat("sonarChirpGain", D.sonarChirpGain), 0.1, 1.0)
+        sonarSensitivity = clampF(loadFloat("sonarSensitivity", D.sonarSensitivity), 0.2, 2.5)
+        magnetometerEnabled = loadBool("magnetometerEnabled", D.magnetometerEnabled)
+        autoPinMagMarkers = loadBool("autoPinMagMarkers", D.autoPinMagMarkers)
+        magAnomalyThresholdUT = clampD(loadDouble("magAnomalyThresholdUT", D.magAnomalyThresholdUT), 5.0, 100.0)
+        barometerEnabled = loadBool("barometerEnabled", D.barometerEnabled)
+        baroSpikeThresholdKPa = clampD(loadDouble("baroSpikeThresholdKPa", D.baroSpikeThresholdKPa), 0.005, 0.10)
+        rfHeatmapEnabled = loadBool("rfHeatmapEnabled", D.rfHeatmapEnabled)
+        rfCloudOpacity = clampF(loadFloat("rfCloudOpacity", D.rfCloudOpacity), 0.10, 0.80)
+        rfCloudSpacingMeters = clampF(loadFloat("rfCloudSpacingMeters", D.rfCloudSpacingMeters), 0.15, 1.0)
+        fusionLidarWeight = clampD(loadDouble("fusionLidarWeight", D.fusionLidarWeight), 0.0, 1.0)
+        fusionAgreementWindowM = clampD(loadDouble("fusionAgreementWindowM", D.fusionAgreementWindowM), 0.10, 1.50)
+        radarMaxRangeM = clampD(loadDouble("radarMaxRangeM", D.radarMaxRangeM), 3.0, 25.0)
+        radarSweepSpeed = clampD(loadDouble("radarSweepSpeed", D.radarSweepSpeed), 0.3, 2.5)
+    }
+
+    /// Restore every toggle and slider to its default and persist.
+    func resetToDefaults() {
+        lidarMeshEnabled = D.lidarMeshEnabled
+        orbLaunchSpeed = D.orbLaunchSpeed
+        orbRestitution = D.orbRestitution
+        bleScanEnabled = D.bleScanEnabled
+        bleAppleOnly = D.bleAppleOnly
+        bleSmoothing = D.bleSmoothing
+        blePathLossExponent = D.blePathLossExponent
+        beaconTxEnabled = D.beaconTxEnabled
+        pingBurstCount = D.pingBurstCount
+        uwbEnabled = D.uwbEnabled
+        sonarEnabled = D.sonarEnabled
+        sonarChirpGain = D.sonarChirpGain
+        sonarSensitivity = D.sonarSensitivity
+        magnetometerEnabled = D.magnetometerEnabled
+        autoPinMagMarkers = D.autoPinMagMarkers
+        magAnomalyThresholdUT = D.magAnomalyThresholdUT
+        barometerEnabled = D.barometerEnabled
+        baroSpikeThresholdKPa = D.baroSpikeThresholdKPa
+        rfHeatmapEnabled = D.rfHeatmapEnabled
+        rfCloudOpacity = D.rfCloudOpacity
+        rfCloudSpacingMeters = D.rfCloudSpacingMeters
+        fusionLidarWeight = D.fusionLidarWeight
+        fusionAgreementWindowM = D.fusionAgreementWindowM
+        radarMaxRangeM = D.radarMaxRangeM
+        radarSweepSpeed = D.radarSweepSpeed
+    }
+
+    private func saveBool(_ v: Bool, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }
+    private func saveFloat(_ v: Float, _ n: String) { if !loading { ud.set(Double(v), forKey: K.key(n)) } }
+    private func saveDouble(_ v: Double, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }
+    private func saveInt(_ v: Int, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }
+
+    private func loadBool(_ n: String, _ d: Bool) -> Bool {
+        (ud.object(forKey: K.key(n)) as? Bool) ?? d
+    }
+    private func loadFloat(_ n: String, _ d: Float) -> Float {
+        if let x = ud.object(forKey: K.key(n)) as? Double, x.isFinite { return Float(x) }
+        return d
+    }
+    private func loadDouble(_ n: String, _ d: Double) -> Double {
+        if let x = ud.object(forKey: K.key(n)) as? Double, x.isFinite { return x }
+        return d
+    }
+    private func loadInt(_ n: String, _ d: Int) -> Int {
+        (ud.object(forKey: K.key(n)) as? Int) ?? d
+    }
+    private func clampF(_ v: Float, _ lo: Float, _ hi: Float) -> Float { min(max(v, lo), hi) }
+    private func clampD(_ v: Double, _ lo: Double, _ hi: Double) -> Double { min(max(v, lo), hi) }
+}
