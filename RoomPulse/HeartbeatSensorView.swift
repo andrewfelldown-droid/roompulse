@@ -122,7 +122,8 @@ struct HeartbeatSensorView: View {
     }
 
     private var nearestText: String {
-        guard let n = blips.map({ $0.distance }).min() else { return "--.-m" }
+        let finite = blips.map(\.distance).filter { $0.isFinite }
+        guard let n = finite.min() else { return "--.-m" }
         return String(format: "%.1fm", n)
     }
 
@@ -130,6 +131,7 @@ struct HeartbeatSensorView: View {
         let wrapped = new < old // sweep restarted
         var hit = false
         for b in blips {
+            guard b.bearing.isFinite, b.distance.isFinite else { continue }
             var a = Double(b.bearing)
             if a < 0 { a += 2 * Double.pi }
             let crossed = wrapped ? (a >= old || a < new) : (a >= old && a < new)
@@ -193,6 +195,7 @@ struct HeartbeatSensorView: View {
 
         // Blips
         for b in blips {
+            guard b.bearing.isFinite, b.distance.isFinite else { continue }
             let d = min(b.distance, maxRange) / maxRange
             let r = radius * CGFloat(d)
             let p = CGPoint(x: c.x + r * CGFloat(sin(b.bearing)), y: c.y - r * CGFloat(cos(b.bearing)))
@@ -214,8 +217,8 @@ struct HeartbeatSensorView: View {
                 ctx.fill(diamond, with: .color(Color(red: 1.0, green: 0.75, blue: 0.15)))
                 ctx.stroke(diamond, with: .color(.red.opacity(0.9)), lineWidth: 1)
             case .friend:
-                let s: CGFloat = expanded ? 7 : 5
-                let color = Color.red
+                let s: CGFloat = expanded ? 9 : 6.5
+                let color = Color(red: 1.0, green: 0.133, blue: 0.20)
                 let haloR = s * (2 + CGFloat(pulse))
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
                          with: .color(color.opacity(0.15 + 0.4 * glow)))
@@ -227,13 +230,13 @@ struct HeartbeatSensorView: View {
                 dia.closeSubpath()
                 ctx.fill(dia, with: .color(color))
             case .appleBLE, .ble:
-                let s: CGFloat = expanded ? 5 : 3.5
-                let color: Color = b.isPhoneDevice ? Color.red : Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.7)
+                let s: CGFloat = b.isPhoneDevice ? (expanded ? 8 : 6) : (expanded ? 5 : 3.5)
+                let color: Color = b.isPhoneDevice ? Color(red: 1.0, green: 0.133, blue: 0.20) : Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.7)
                 let haloR = s * (2 + CGFloat(pulse))
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
-                         with: .color(color.opacity(b.isPhoneDevice ? 0.22 + 0.45 * glow : 0.08 + 0.2 * glow)))
+                         with: .color(color.opacity(b.isPhoneDevice ? 0.28 + 0.5 * glow : 0.08 + 0.2 * glow)))
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - s, y: p.y - s, width: s * 2, height: s * 2)),
-                         with: .color(color.opacity(b.isPhoneDevice ? 0.95 : 0.55 + 0.25 * glow)))
+                         with: .color(color.opacity(b.isPhoneDevice ? 1.0 : 0.55 + 0.25 * glow)))
             }
         }
     }

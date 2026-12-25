@@ -37,6 +37,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var mappedWorldPosition: SIMD3<Float>? = nil
         var samples: [BLEMapSample] = []
         var appleContinuityType: UInt8? = nil
+        var isFastPair: Bool = false
     }
 
     @Published private(set) var devices: [Device] = []
@@ -142,6 +143,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
         let tx = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.floatValue
         let manufacturerFallback = Self.manufacturerLabel(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, isApple: isApple, appleKind: appleKind)
+        let isFastPair = Self.advertisementHasFastPair(advertisementData)
 
         // RoomPulse Friend Beacon detection: service UUID or "RP:" local-name prefix.
         var isFriend = false
@@ -168,8 +170,11 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             if let appleType = Self.appleContinuityType(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data) {
                 d.appleContinuityType = appleType
             }
+            if isFastPair { d.isFastPair = true }
             d.isPhoneDevice = Self.isPhoneDevice(name: d.name ?? localName,
                                                  isFriend: d.isFriend || isFriend,
+                                                 isApple: d.isApple,
+                                                 isFastPair: d.isFastPair,
                                                  appleContinuityType: d.appleContinuityType)
             d.lastSeen = now
             // Track the heading where this device is loudest (peak hold with slow decay so it can adapt).
@@ -207,7 +212,12 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.pingSequence = pingSeq
             d.manufacturerFallback = manufacturerFallback
             d.appleContinuityType = Self.appleContinuityType(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
-            d.isPhoneDevice = Self.isPhoneDevice(name: localName, isFriend: isFriend, appleContinuityType: d.appleContinuityType)
+            d.isFastPair = isFastPair
+            d.isPhoneDevice = Self.isPhoneDevice(name: localName,
+                                                 isFriend: isFriend,
+                                                 isApple: isApple,
+                                                 isFastPair: isFastPair,
+                                                 appleContinuityType: d.appleContinuityType)
             recordMappingSample(&d, rssi: rssi)
             store[id] = d
         }
@@ -307,19 +317,35 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         return bestCost.isFinite ? best : nil
     }
 
-    static func isPhoneDevice(name: String?, isFriend: Bool, appleContinuityType: UInt8?) -> Bool {
+    static func isPhoneDevice(name: String?,
+                              isFriend: Bool,
+                              isApple: Bool,
+                              isFastPair: Bool,
+                              appleContinuityType: UInt8?) -> Bool {
         let lowered = (name ?? "").lowercased()
-        let excluded = ["tv", "bose", "soundlink", "refrigerator", "crystal uhd", "watch", "airpods"]
+        let excluded = [
+            "tv", "bose", "soundlink", "refrigerator", "crystal uhd",
+            "watch", "airpods", "airpod", "speaker", "homepod",
+            "macbook", "imac", "mac mini", "mac studio", "ipad", "airtag"
+        ]
         if excluded.contains(where: { lowered.contains($0) }) { return false }
         if isFriend { return true }
-        if let type = appleContinuityType {
-            switch type {
-            case 0x10, 0x0F, 0x05, 0x0C: return true
-            default: break
-            }
-        }
+        if isFastPair { return true }
+        // Unnamed Apple Continuity packets (Nearby Info, AirDrop, Find My, Handoff)
+        // are treated as phones unless the advertised name is a known non-phone.
+        if isApple || appleContinuityType != nil { return true }
         let phoneHints = ["iphone", "phone", "pixel", "galaxy", "android"]
         return phoneHints.contains(where: { lowered.contains($0) })
+    }
+
+    /// Android Fast Pair advertises service UUID 0xFE2C.
+    private static func advertisementHasFastPair(_ advertisementData: [String: Any]) -> Bool {
+        let fastPair = CBUUID(string: "FE2C")
+        let lists: [[CBUUID]] = [
+            (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [],
+            (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID]) ?? []
+        ]
+        return lists.contains(where: { $0.contains(fastPair) })
     }
 
     private static func appleContinuityType(_ data: Data?) -> UInt8? {
