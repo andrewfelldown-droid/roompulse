@@ -3,6 +3,7 @@ import UIKit
 import ARKit
 import RealityKit
 import Combine
+import CoreVideo
 import simd
 
 /// Owns the RealityKit ARView: LiDAR scene reconstruction, neon mesh visualization,
@@ -59,12 +60,36 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     private let meshAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private let bleAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private let baroAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
-    private var baroTrails: [BaroTrailNode] = []
-    private let maxBaroTrails = 48
+    private var movementGhosts: [MovementGhostNode] = []
+    private let maxMovementGhosts = 42
+    /// Live LiDAR depth-diff movement detector (BARO HB / after-image mode).
+    var movementDetectionEnabled: Bool = false {
+        didSet {
+            if movementDetectionEnabled && !oldValue {
+                pendingBaselineLock = true
+            }
+        }
+    }
+    @Published private(set) var movementGhostCount: Int = 0
+    @Published private(set) var movementBaselineLocked: Bool = false
+    @Published private(set) var movementBaselineVoxelCount: Int = 0
+    private var pendingBaselineLock = false
+    private var baselineVoxels: [VoxelKey: SIMD3<Float>] = [:]
+    private var lastDepthDetectTime: TimeInterval = 0
+    private var lastDetectCameraPosition: SIMD3<Float>? = nil
+    private var lastDetectCameraYaw: Float? = nil
+    private var previousMovementKeys: Set<VoxelKey> = []
+    private let depthDetectInterval: TimeInterval = 0.125
+    private let movementDeltaMeters: Float = 0.18
+    private let minMovementRangeMeters: Float = 0.40
+    private let voxelCellMeters: Float = 0.10
+    private let maxBaselineVoxels = 18_000
     private var orbs: [ModelEntity] = []
     private let maxOrbs = 24
     private var persistedMeshes: [UUID: PersistentMeshChunk] = [:]
     private var lastMeshRebuild: [UUID: TimeInterval] = [:]
+    /// Sampled world vertices from every scanned mesh chunk, including rooms that left the live LiDAR window.
+    private var meshBaselineSamples: [UUID: [SIMD3<Float>]] = [:]
 
     private var bleMarkers: [String: ModelEntity] = [:]
 
@@ -111,12 +136,18 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         clearPersistedMeshes()
 
         var opts: ARView.Environment.SceneUnderstanding.Options = []
-        opts.insert(.occlusion)
+        // X-Ray ON by default: keep physics / lighting / collision so raycasts and orbs
+        // still hit real walls, but never occlude 3D BLE markers, locked targets, or
+        // persisted scanned room meshes that sit on the other side of a wall.
         opts.insert(.physics)
         opts.insert(.receivesLighting)
         opts.insert(.collision)
         arView.environment.sceneUnderstanding.options = opts
         applyMeshVisibility()
+        clearMovementBaseline()
+        if movementDetectionEnabled {
+            pendingBaselineLock = true
+        }
     }
 
     func pause() {
@@ -172,6 +203,8 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             lastCenterRayTime = frame.timestamp
             updateCenterRaycast()
         }
+        processSceneDepth(frame)
+        tickMovementGhosts()
         switch frame.camera.trackingState {
         case .normal: setTracking("Tracking")
         case .notAvailable: setTracking("Not tracking")
@@ -259,6 +292,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         orbCount = 0
         clearMarkers()
         clearRFClouds()
+        clearMovementGhosts()
     }
 
     // MARK: - Round 3: 3D RF heatmap clouds
@@ -348,7 +382,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                                         relativeTo: nil)
         for h in hits {
             // Ignore our own orbs / markers.
-            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" || h.entity.name == "rp-baro" { continue }
+            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" || h.entity.name == "rp-baro" || h.entity.name == "rp-ghost" { continue }
             let d = simd_distance(h.position, origin)
             if d > 0.1 { return (h.position, d) }
         }
@@ -555,6 +589,8 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         if let wire = LiDARMeshGeometry.wireframeMesh(from: anchor.geometry) {
             chunk.wire.model = ModelComponent(mesh: wire, materials: chunk.wire.model?.materials ?? [UnlitMaterial(color: .cyan)])
         }
+        meshBaselineSamples[anchor.identifier] = LiDARMeshGeometry.sampledWorldPositions(from: anchor, step: 5)
+        ingestMeshBaseline(anchor)
         let keepForBaro = barometerKeepsMesh
         let show = (meshVisible || keepForBaro) && (meshViewMode != .minimal || keepForBaro)
         let mode: MeshViewMode = (keepForBaro && meshViewMode == .minimal) ? .wireframe : meshViewMode
@@ -565,6 +601,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         for (_, chunk) in persistedMeshes { chunk.root.removeFromParent() }
         persistedMeshes.removeAll()
         lastMeshRebuild.removeAll()
+        meshBaselineSamples.removeAll()
         persistedMeshCount = 0
     }
 
@@ -663,30 +700,33 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         return (CGPoint(x: x, y: y), true)
     }
 
-    // MARK: - Barometer movement after-image
+    // MARK: - Live LiDAR depth-diff movement after-images
 
-    /// Drops a small fading ping on the scanned room surface when a pressure wave fires.
-    /// After-images stay in world space on LiDAR hits and never spawn as camera-filling blobs.
-    func placeBaroAfterImage(cameraTransform: simd_float4x4, intensity: Float) {
-        let origin = SensorMath.cameraPosition(cameraTransform)
-        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return }
-        guard let hit = centerRayHit(),
-              hit.position.x.isFinite, hit.position.y.isFinite, hit.position.z.isFinite,
-              hit.distance.isFinite, hit.distance >= 0.85 else { return }
-        let strength = min(max(intensity, 0.15), 0.72)
-        let delta = origin - hit.position
-        let len = simd_length(delta)
-        let toCam = len > 1e-4 ? delta / len : SIMD3<Float>(0, 0, 1)
-        let point = hit.position + toCam * 0.025
-        guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { return }
-        spawnBaroTrailNode(at: point, intensity: strength, delay: 0)
-        tickBaroAfterImages()
+    /// Snapshot the static room from the current LiDAR mesh + live depth map.
+    func relockMovementBaseline() {
+        pendingBaselineLock = true
+        movementBaselineLocked = false
     }
 
-    func tickBaroAfterImages() {
+    func liveMovementContacts() -> [MovementContact] {
+        let cam = cameraTransform
+        let origin = SensorMath.cameraPosition(cam)
+        var out: [MovementContact] = []
+        out.reserveCapacity(movementGhosts.count)
+        for ghost in movementGhosts {
+            let p = ghost.entity.position
+            guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { continue }
+            let d = simd_distance(p, origin)
+            guard d.isFinite, d > 0.05 else { continue }
+            out.append(MovementContact(id: ghost.id.uuidString, position: p, distance: d, intensity: ghost.intensity))
+        }
+        return out
+    }
+
+    func tickMovementGhosts() {
         let now = Date()
-        var kept: [BaroTrailNode] = []
-        for node in baroTrails {
+        var kept: [MovementGhostNode] = []
+        for node in movementGhosts {
             let age = max(0, now.timeIntervalSince(node.born))
             if age >= node.lifetime {
                 node.entity.removeFromParent()
@@ -694,47 +734,413 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
             let remain = min(max(Float(1 - age / node.lifetime), 0), 1)
             let alpha = max(0, node.baseAlpha * remain * remain)
-            applyBaroTrailOpacity(node.entity, alpha: alpha)
-            node.entity.scale = SIMD3<Float>(repeating: 1)
+            applyMovementGhostOpacity(node.entity, alpha: alpha)
             kept.append(node)
         }
-        baroTrails = kept
+        movementGhosts = kept
+        if movementGhostCount != movementGhosts.count {
+            movementGhostCount = movementGhosts.count
+        }
     }
 
-    func clearBaroAfterImages() {
-        for node in baroTrails { node.entity.removeFromParent() }
-        baroTrails.removeAll()
+    func clearMovementGhosts() {
+        for node in movementGhosts { node.entity.removeFromParent() }
+        movementGhosts.removeAll()
+        movementGhostCount = 0
+        previousMovementKeys.removeAll()
     }
 
-    private func spawnBaroTrailNode(at position: SIMD3<Float>, intensity: Float, delay: TimeInterval) {
-        let radius: Float = 0.022 + 0.014 * intensity
-        let alpha = 0.10 + 0.10 * intensity
-        let color = UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: CGFloat(alpha))
+    private func processSceneDepth(_ frame: ARFrame) {
+        let shouldDetect = movementDetectionEnabled || pendingBaselineLock
+        guard shouldDetect else { return }
+        if !pendingBaselineLock, frame.timestamp - lastDepthDetectTime < depthDetectInterval {
+            return
+        }
+        lastDepthDetectTime = frame.timestamp
+
+        let sampled = sampleSceneDepthPoints(frame)
+        if pendingBaselineLock || (movementDetectionEnabled && !movementBaselineLocked) {
+            captureMovementBaseline(depthPoints: sampled)
+            if movementBaselineLocked {
+                pendingBaselineLock = false
+            }
+            previousMovementKeys.removeAll()
+            lastDetectCameraPosition = SensorMath.cameraPosition(frame.camera.transform)
+            lastDetectCameraYaw = SensorMath.cameraYaw(frame.camera.transform)
+            return
+        }
+
+        guard movementDetectionEnabled, movementBaselineLocked else { return }
+        detectMovement(from: sampled, camera: frame.camera.transform)
+    }
+
+    private func captureMovementBaseline(depthPoints: [SIMD3<Float>]) {
+        baselineVoxels.removeAll(keepingCapacity: true)
+        for (_, points) in meshBaselineSamples {
+            for point in points {
+                insertBaselineVoxel(point)
+            }
+        }
+        if let sessionAnchors = arView.session.currentFrame?.anchors {
+            for anchor in sessionAnchors {
+                guard let mesh = anchor as? ARMeshAnchor else { continue }
+                let points = LiDARMeshGeometry.sampledWorldPositions(from: mesh, step: 5)
+                meshBaselineSamples[mesh.identifier] = points
+                for point in points {
+                    insertBaselineVoxel(point)
+                }
+            }
+        }
+        for point in depthPoints {
+            insertBaselineVoxel(point)
+        }
+        movementBaselineVoxelCount = baselineVoxels.count
+        movementBaselineLocked = !baselineVoxels.isEmpty
+    }
+
+    private func ingestMeshBaseline(_ anchor: ARMeshAnchor) {
+        guard movementDetectionEnabled || pendingBaselineLock || movementBaselineLocked else { return }
+        let points = meshBaselineSamples[anchor.identifier] ?? LiDARMeshGeometry.sampledWorldPositions(from: anchor, step: 5)
+        for point in points {
+            insertBaselineVoxel(point)
+        }
+        if !baselineVoxels.isEmpty {
+            movementBaselineLocked = true
+            movementBaselineVoxelCount = baselineVoxels.count
+        }
+    }
+
+    private func insertBaselineVoxel(_ point: SIMD3<Float>) {
+        guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { return }
+        guard baselineVoxels.count < maxBaselineVoxels else { return }
+        let key = VoxelKey(point, cell: voxelCellMeters)
+        if baselineVoxels[key] == nil {
+            baselineVoxels[key] = point
+        }
+    }
+
+    private func clearMovementBaseline() {
+        baselineVoxels.removeAll()
+        previousMovementKeys.removeAll()
+        pendingBaselineLock = false
+        movementBaselineLocked = false
+        movementBaselineVoxelCount = 0
+        lastDetectCameraPosition = nil
+        lastDetectCameraYaw = nil
+    }
+
+    private func detectMovement(from points: [SIMD3<Float>], camera: simd_float4x4) {
+        let origin = SensorMath.cameraPosition(camera)
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return }
+
+        let yaw = SensorMath.cameraYaw(camera)
+        var jitter = false
+        if let lastPos = lastDetectCameraPosition {
+            let moved = simd_distance(lastPos, origin)
+            if moved.isFinite, moved > 0.09 { jitter = true }
+        }
+        if let lastYaw = lastDetectCameraYaw {
+            let dyaw = abs(SensorMath.wrapAngle(yaw - lastYaw))
+            if dyaw.isFinite, dyaw > 0.14 { jitter = true }
+        }
+        lastDetectCameraPosition = origin
+        lastDetectCameraYaw = yaw
+        if jitter {
+            previousMovementKeys.removeAll()
+            return
+        }
+
+        var movedPoints: [SIMD3<Float>] = []
+        var movedKeys: Set<VoxelKey> = []
+        movedPoints.reserveCapacity(32)
+
+        for point in points {
+            let range = simd_distance(point, origin)
+            guard range.isFinite, range >= minMovementRangeMeters, range <= 6.5 else { continue }
+            if isNearBaseline(point) { continue }
+            // Only treat a live hit as movement when it sits closer than the static room
+            // along the same view ray. Unscanned walls in a new room must not ghost.
+            guard isCloserThanBaseline(point, origin: origin) else { continue }
+            let key = VoxelKey(point, cell: voxelCellMeters)
+            movedKeys.insert(key)
+            if hasRecentMovementNeighbor(key) {
+                movedPoints.append(point)
+            }
+        }
+
+        previousMovementKeys = movedKeys
+        guard !movedPoints.isEmpty else { return }
+
+        let clusters = clusterMovementPoints(movedPoints)
+        for cluster in clusters {
+            spawnMovementGhost(at: cluster.center, intensity: cluster.intensity)
+        }
+        tickMovementGhosts()
+    }
+
+    private func hasRecentMovementNeighbor(_ key: VoxelKey) -> Bool {
+        for dx in -1...1 {
+            for dy in -1...1 {
+                for dz in -1...1 {
+                    let neighbor = VoxelKey(x: key.x + Int32(dx), y: key.y + Int32(dy), z: key.z + Int32(dz))
+                    if previousMovementKeys.contains(neighbor) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private func isNearBaseline(_ point: SIMD3<Float>) -> Bool {
+        nearestBaselinePoint(to: point) != nil
+    }
+
+    private func nearestBaselinePoint(to point: SIMD3<Float>) -> SIMD3<Float>? {
+        let key = VoxelKey(point, cell: voxelCellMeters)
+        var best: SIMD3<Float>? = nil
+        var bestDist = movementDeltaMeters
+        for dx in -2...2 {
+            for dy in -2...2 {
+                for dz in -2...2 {
+                    let neighbor = VoxelKey(x: key.x + Int32(dx), y: key.y + Int32(dy), z: key.z + Int32(dz))
+                    guard let stored = baselineVoxels[neighbor] else { continue }
+                    let d = simd_distance(stored, point)
+                    if d.isFinite, d < bestDist {
+                        bestDist = d
+                        best = stored
+                    }
+                }
+            }
+        }
+        return best
+    }
+
+    /// True when the live point sits at least 0.18 m closer to the camera than the nearest
+    /// static-room voxel along a similar viewing direction.
+    private func isCloserThanBaseline(_ point: SIMD3<Float>, origin: SIMD3<Float>) -> Bool {
+        let liveRange = simd_distance(point, origin)
+        guard liveRange.isFinite else { return false }
+        let dir = point - origin
+        let len = simd_length(dir)
+        guard len > 1e-4 else { return false }
+        let ray = dir / len
+        var nearestAlongRay: Float = .greatestFiniteMagnitude
+        // Probe a few voxels along the camera ray behind the live hit.
+        var t = liveRange + movementDeltaMeters
+        while t <= min(liveRange + 1.6, 6.5) {
+            let probe = origin + ray * t
+            if let hit = nearestBaselinePoint(to: probe) {
+                let hitRange = simd_distance(hit, origin)
+                if hitRange.isFinite, hitRange < nearestAlongRay {
+                    nearestAlongRay = hitRange
+                }
+            }
+            t += voxelCellMeters
+        }
+        guard nearestAlongRay.isFinite, nearestAlongRay < .greatestFiniteMagnitude else { return false }
+        return nearestAlongRay - liveRange >= movementDeltaMeters
+    }
+
+    private func clusterMovementPoints(_ points: [SIMD3<Float>]) -> [(center: SIMD3<Float>, intensity: Float)] {
+        var remaining = points
+        var clusters: [(center: SIMD3<Float>, intensity: Float)] = []
+        while let seed = remaining.first {
+            remaining.removeFirst()
+            var members = [seed]
+            var i = 0
+            while i < remaining.count {
+                if simd_distance(remaining[i], seed) <= 0.24 {
+                    members.append(remaining.remove(at: i))
+                } else {
+                    i += 1
+                }
+            }
+            guard members.count >= 2 else { continue }
+            var sum = SIMD3<Float>(repeating: 0)
+            for m in members { sum += m }
+            let center = sum / Float(members.count)
+            guard center.x.isFinite, center.y.isFinite, center.z.isFinite else { continue }
+            if movementGhosts.contains(where: { simd_distance($0.entity.position, center) < 0.16 && Date().timeIntervalSince($0.born) < 0.45 }) {
+                continue
+            }
+            let intensity = min(max(Float(members.count) / 10.0, 0.35), 1)
+            clusters.append((center, intensity))
+            if clusters.count >= 6 { break }
+        }
+        return clusters
+    }
+
+    private func spawnMovementGhost(at position: SIMD3<Float>, intensity: Float) {
+        guard position.x.isFinite, position.y.isFinite, position.z.isFinite else { return }
+        let strength = min(max(intensity, 0.3), 1)
+        let radius: Float = 0.038 + 0.018 * strength
+        let alpha: Float = 0.42 + 0.22 * strength
+        let color = UIColor(red: 0.78, green: 0.96, blue: 1.0, alpha: CGFloat(alpha))
         var core = UnlitMaterial(color: color)
         core.blending = .transparent(opacity: .init(floatLiteral: alpha))
         let node = ModelEntity(mesh: MeshResource.generateSphere(radius: radius), materials: [core])
-        node.name = "rp-baro"
+        node.name = "rp-ghost"
         node.position = position
+
+        let haloAlpha = alpha * 0.38
+        var halo = UnlitMaterial(color: UIColor(red: 0.55, green: 0.90, blue: 1.0, alpha: CGFloat(haloAlpha)))
+        halo.blending = .transparent(opacity: .init(floatLiteral: haloAlpha))
+        let glow = ModelEntity(mesh: MeshResource.generateSphere(radius: radius * 1.85), materials: [halo])
+        glow.name = "rp-ghost"
+        node.addChild(glow)
+
         baroAnchor.addChild(node)
-        baroTrails.append(BaroTrailNode(entity: node, born: Date().addingTimeInterval(delay), lifetime: 1.6, baseAlpha: alpha))
-        if baroTrails.count > maxBaroTrails {
-            baroTrails.removeFirst().entity.removeFromParent()
+        movementGhosts.append(MovementGhostNode(id: UUID(), entity: node, born: Date(), lifetime: 3.0, baseAlpha: alpha, intensity: strength))
+        if movementGhosts.count > maxMovementGhosts {
+            movementGhosts.removeFirst().entity.removeFromParent()
+        }
+        movementGhostCount = movementGhosts.count
+    }
+
+    private func applyMovementGhostOpacity(_ entity: ModelEntity, alpha: Float) {
+        let a = min(max(alpha, 0), 1)
+        var core = UnlitMaterial(color: UIColor(red: 0.78, green: 0.96, blue: 1.0, alpha: CGFloat(a)))
+        core.blending = .transparent(opacity: .init(floatLiteral: a))
+        entity.model?.materials = [core]
+        if let glow = entity.children.first as? ModelEntity {
+            let h = a * 0.38
+            var halo = UnlitMaterial(color: UIColor(red: 0.55, green: 0.90, blue: 1.0, alpha: CGFloat(h)))
+            halo.blending = .transparent(opacity: .init(floatLiteral: h))
+            glow.model?.materials = [halo]
         }
     }
 
-    private func applyBaroTrailOpacity(_ entity: ModelEntity, alpha: Float) {
-        let a = min(max(alpha, 0), 1)
-        var core = UnlitMaterial(color: UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: CGFloat(a)))
-        core.blending = .transparent(opacity: .init(floatLiteral: a))
-        entity.model?.materials = [core]
+    private func sampleSceneDepthPoints(_ frame: ARFrame) -> [SIMD3<Float>] {
+        guard let sceneDepth = frame.sceneDepth else { return [] }
+        let depthMap = sceneDepth.depthMap
+        let confidenceMap = sceneDepth.confidenceMap
+
+        let depthLock = CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        guard depthLock == kCVReturnSuccess else { return [] }
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+
+        var confidenceLocked = false
+        if let confidenceMap {
+            let cLock = CVPixelBufferLockBaseAddress(confidenceMap, .readOnly)
+            confidenceLocked = (cLock == kCVReturnSuccess)
+        }
+        defer {
+            if confidenceLocked, let confidenceMap {
+                CVPixelBufferUnlockBaseAddress(confidenceMap, .readOnly)
+            }
+        }
+
+        guard CVPixelBufferGetPixelFormatType(depthMap) == kCVPixelFormatType_DepthFloat32,
+              let depthBase = CVPixelBufferGetBaseAddress(depthMap) else { return [] }
+
+        let width = CVPixelBufferGetWidth(depthMap)
+        let height = CVPixelBufferGetHeight(depthMap)
+        let depthBytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+        guard width > 8, height > 8, depthBytesPerRow >= width * MemoryLayout<Float32>.size else { return [] }
+
+        var confidenceBase: UnsafeMutableRawPointer? = nil
+        var confidenceBytesPerRow = 0
+        var confidenceWidth = 0
+        var confidenceHeight = 0
+        if confidenceLocked, let confidenceMap, let cBase = CVPixelBufferGetBaseAddress(confidenceMap) {
+            confidenceBase = cBase
+            confidenceBytesPerRow = CVPixelBufferGetBytesPerRow(confidenceMap)
+            confidenceWidth = CVPixelBufferGetWidth(confidenceMap)
+            confidenceHeight = CVPixelBufferGetHeight(confidenceMap)
+        }
+
+        let imageRes = frame.camera.imageResolution
+        guard imageRes.width > 1, imageRes.height > 1 else { return [] }
+        let intrinsics = frame.camera.intrinsics
+        let sx = Float(width) / Float(imageRes.width)
+        let sy = Float(height) / Float(imageRes.height)
+        let fx = intrinsics.columns.0.x * sx
+        let fy = intrinsics.columns.1.y * sy
+        let cx = intrinsics.columns.2.x * sx
+        let cy = intrinsics.columns.2.y * sy
+        guard fx.isFinite, fy.isFinite, cx.isFinite, cy.isFinite, abs(fx) > 1e-3, abs(fy) > 1e-3 else { return [] }
+
+        let cam = frame.camera.transform
+        let step = 7
+        var points: [SIMD3<Float>] = []
+        points.reserveCapacity((width / step) * (height / step))
+
+        var v = step / 2
+        while v < height {
+            let depthRow = depthBase.advanced(by: v * depthBytesPerRow).assumingMemoryBound(to: Float32.self)
+            var u = step / 2
+            while u < width {
+                let depth = Float(depthRow[u])
+                if depth.isFinite, depth >= minMovementRangeMeters, depth <= 6.5 {
+                    var confident = confidenceMap == nil
+                    if confidenceMap != nil {
+                        confident = false
+                        if let confidenceBase, confidenceWidth > 0, confidenceHeight > 0, confidenceBytesPerRow >= confidenceWidth {
+                            let cu = min(max(u * confidenceWidth / max(width, 1), 0), confidenceWidth - 1)
+                            let cv = min(max(v * confidenceHeight / max(height, 1), 0), confidenceHeight - 1)
+                            let cRow = confidenceBase.advanced(by: cv * confidenceBytesPerRow).assumingMemoryBound(to: UInt8.self)
+                            // ARConfidenceLevel: 0 low, 1 medium, 2 high.
+                            confident = cRow[cu] >= 2
+                        }
+                    }
+                    if confident {
+                        let x = (Float(u) - cx) * depth / fx
+                        let y = (Float(v) - cy) * depth / fy
+                        let local = SIMD4<Float>(x, -y, -depth, 1)
+                        let world = cam * local
+                        if world.x.isFinite, world.y.isFinite, world.z.isFinite {
+                            points.append(SIMD3<Float>(world.x, world.y, world.z))
+                        }
+                    }
+                }
+                u += step
+            }
+            v += step
+        }
+        return points
     }
 }
 
-private struct BaroTrailNode {
+struct MovementContact {
+    let id: String
+    let position: SIMD3<Float>
+    let distance: Float
+    let intensity: Float
+}
+
+private struct MovementGhostNode {
+    let id: UUID
     let entity: ModelEntity
     let born: Date
     let lifetime: TimeInterval
     let baseAlpha: Float
+    let intensity: Float
+}
+
+private struct VoxelKey: Hashable {
+    let x: Int32
+    let y: Int32
+    let z: Int32
+
+    init(x: Int32, y: Int32, z: Int32) {
+        self.x = x
+        self.y = y
+        self.z = z
+    }
+
+    init(_ point: SIMD3<Float>, cell: Float) {
+        let c = max(cell, 0.04)
+        x = Self.quantize(point.x, cell: c)
+        y = Self.quantize(point.y, cell: c)
+        z = Self.quantize(point.z, cell: c)
+    }
+
+    private static func quantize(_ value: Float, cell: Float) -> Int32 {
+        guard value.isFinite else { return 0 }
+        let q = (value / cell).rounded()
+        if q >= Float(Int32.max) { return Int32.max }
+        if q <= Float(Int32.min) { return Int32.min }
+        return Int32(q)
+    }
 }
 
 struct BLEMarkerSnapshot {

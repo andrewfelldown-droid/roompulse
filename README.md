@@ -2,14 +2,14 @@
 
 Native SwiftUI + RealityKit app for exploring what the iPhone 17 Pro can sense:
 
-- **Live LiDAR neon room mesh**: ARKit scene reconstruction (mesh with classification) drawn as a wireframe over your real walls, floor and furniture, with occlusion and physics on the real geometry.
+- **Live LiDAR neon room mesh**: ARKit scene reconstruction (mesh with classification) drawn as a wireframe over your real walls, floor and furniture, with physics and collision on the real geometry. X-Ray is on by default so 3D markers stay visible through walls.
 - **Physics orbs**: tap anywhere to launch a glowing orb that bounces off your real LiDAR surfaces and disappears behind real furniture.
 - **COD-style Heartbeat Sensor** (bottom-left, tap to expand): phosphor radar with a sweeping arc, 2 m / 5 m / 10 m rings, nearest-target distance, target count, and a synthesized ping when the sweep crosses a target. Gold/red diamonds = UWB-locked iPhones, cyan/green dots = passive Bluetooth devices.
 - **Through-wall phone detector**:
   - *Passive BLE*: scans all nearby advertising Bluetooth devices (no pairing), flags Apple devices (company ID 0x004C), smooths signal strength, estimates distance, and remembers the direction you were facing when each device was loudest. Filter chip switches between Apple-only and all BLE.
   - *UWB lock*: two iPhones running RoomPulse find each other automatically over the local network (MultipeerConnectivity) and use Ultra Wideband (Nearby Interaction) for precise distance and direction, shown as a locked through-wall beacon.
 - **Acoustic sonar** (top bar toggle): plays a 15 ms 18–20 kHz chirp every 0.6 s, listens for the echo, estimates rough distance to the wall in front of you, and shows a mini oscilloscope.
-- Through-wall target reticles are drawn as a 2D overlay on top of the AR view, so they stay visible even when LiDAR occlusion hides virtual objects behind real walls.
+- Through-wall target reticles are drawn as a 2D overlay on top of the AR view. 3D BLE markers, locked targets, and persisted room meshes also stay visible through real walls.
 
 ## Round 2 additions
 
@@ -85,5 +85,12 @@ open RoomPulse.xcodeproj
 - **Collapsed HUD tabs**: TRIGGER / tripwire controls live in the **TRIPWIRE** tab, phone finder lives in **PHONES**, and every panel starts closed. The live AR camera view stays open with only the top bar and tab pills.
 - **Dual heartbeat radars**: bottom-left **RADAR** still opens the BLE **HB SENSOR**. Bottom **BARO HB** opens a matching circular radar in the bottom-right for barometer, LiDAR, sonar, magnetometer, and fused-range movement, with sweep, rings, after-image pings, and a red flash on spikes.
 - **Clear camera view**: barometer after-images are small world-space pings on scanned surfaces. They no longer spawn as giant translucent blobs in front of the lens.
+
+## Build 5
+
+- **True see-through-walls**: RealityKit scene-understanding occlusion is off. Physics, lighting, and collision stay on so raycasts and orbs still hit real walls, while 3D BLE markers, locked targets, persisted room meshes, and HUD distance tags remain visible through those walls.
+- **No fake cyan circles**: barometer spikes no longer drop camera-center cyan spheres or auto `G` pins. Nothing is placed wherever the crosshair happens to aim.
+- **Real LiDAR movement after-images**: opening **BARO HB** keeps the scanned room mesh as the static baseline. Live `sceneDepth` is compared against that baseline at about 8 Hz. Only high-confidence points that move closer / change by more than 0.18 m, sit farther than 0.4 m from the lens, and survive camera-jitter filtering spawn fading 3D ghosts at the actual world position of the moving person, hand, or object. Ghosts stay in world space and fade over about 3 seconds.
+- **Honest BARO HB**: the bottom-right radar shows only real movement blips. The footer and BARO HB panel show live ambient pressure delta in Pa, the real waveform, and a door-draft / pressure-wave trigger. **Re-Lock Baseline** snapshots the static room again.
 
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.

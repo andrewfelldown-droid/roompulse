@@ -134,6 +134,32 @@ enum LiDARMeshGeometry {
         edges.insert((UInt64(lo) << 32) | UInt64(hi))
     }
 
+    /// Sampled world-space vertices from a reconstructed mesh chunk, used as a static room baseline.
+    static func sampledWorldPositions(from anchor: ARMeshAnchor, step: Int = 6) -> [SIMD3<Float>] {
+        let source = anchor.geometry.vertices
+        guard source.count > 0 else { return [] }
+        let strideN = max(step, 1)
+        var out: [SIMD3<Float>] = []
+        out.reserveCapacity(max(source.count / strideN, 1))
+        let base = source.buffer.contents()
+        let transform = anchor.transform
+        var i = 0
+        while i < source.count {
+            let ptr = base.advanced(by: source.offset + source.stride * i)
+            let x = ptr.loadUnaligned(fromByteOffset: 0, as: Float.self)
+            let y = ptr.loadUnaligned(fromByteOffset: 4, as: Float.self)
+            let z = ptr.loadUnaligned(fromByteOffset: 8, as: Float.self)
+            if x.isFinite, y.isFinite, z.isFinite {
+                let world = transform * SIMD4<Float>(x, y, z, 1)
+                if world.x.isFinite, world.y.isFinite, world.z.isFinite {
+                    out.append(SIMD3<Float>(world.x, world.y, world.z))
+                }
+            }
+            i += strideN
+        }
+        return out
+    }
+
     private static func vertexPositions(_ source: ARGeometrySource) -> [SIMD3<Float>] {
         var out: [SIMD3<Float>] = []
         out.reserveCapacity(source.count)
