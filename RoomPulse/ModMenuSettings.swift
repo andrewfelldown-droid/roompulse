@@ -44,6 +44,7 @@ final class ModMenuSettings: ObservableObject {
         static let soundEnabled = false
         static let bleTriggerThresholdDBm: Double = 4.8
         static let bleTripwireEnabled = false
+        static let bleSpamAll = false
     }
 
     private enum K {
@@ -120,6 +121,10 @@ final class ModMenuSettings: ObservableObject {
     @Published var soundEnabled: Bool = D.soundEnabled { didSet { saveBool(soundEnabled, "soundEnabled") } }
     @Published var bleTriggerThresholdDBm: Double = D.bleTriggerThresholdDBm { didSet { saveDouble(bleTriggerThresholdDBm, "bleTriggerThresholdDBm") } }
     @Published var bleTripwireEnabled: Bool = D.bleTripwireEnabled { didSet { saveBool(bleTripwireEnabled, "bleTripwireEnabled") } }
+    /// false = CLEAN high-confidence static markers. true = ALL live BLE pings.
+    @Published var bleSpamAll: Bool = D.bleSpamAll { didSet { saveBool(bleSpamAll, "bleSpamAll") } }
+
+    var bleSpamTitle: String { bleSpamAll ? "BLE: ALL" : "BLE: CLEAN" }
 
     func isCategoryVisible(_ category: DeviceCategory) -> Bool {
         switch category {
@@ -186,6 +191,7 @@ final class ModMenuSettings: ObservableObject {
         soundEnabled = false
         bleTriggerThresholdDBm = clampD(loadDouble("bleTriggerThresholdDBm", D.bleTriggerThresholdDBm), 2.0, 10.0)
         bleTripwireEnabled = loadBool("bleTripwireEnabled", D.bleTripwireEnabled)
+        bleSpamAll = loadBool("bleSpamAll", D.bleSpamAll)
     }
 
     /// Restore every toggle and slider to its default and persist.
@@ -227,6 +233,7 @@ final class ModMenuSettings: ObservableObject {
         soundEnabled = D.soundEnabled
         bleTriggerThresholdDBm = D.bleTriggerThresholdDBm
         bleTripwireEnabled = D.bleTripwireEnabled
+        bleSpamAll = D.bleSpamAll
     }
 
     private func saveBool(_ v: Bool, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }

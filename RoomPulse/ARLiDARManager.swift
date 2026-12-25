@@ -583,12 +583,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             persistedMeshes[anchor.identifier] = chunk
         }
         chunk.root.transform = Transform(matrix: anchor.transform)
-        if let solid = LiDARMeshGeometry.triangleMesh(from: anchor.geometry) {
-            chunk.solid.model = ModelComponent(mesh: solid, materials: chunk.solid.model?.materials ?? [UnlitMaterial(color: .cyan)])
-        }
-        if let wire = LiDARMeshGeometry.wireframeMesh(from: anchor.geometry) {
-            chunk.wire.model = ModelComponent(mesh: wire, materials: chunk.wire.model?.materials ?? [UnlitMaterial(color: .cyan)])
-        }
+        chunk.rebuild(from: anchor.geometry)
         meshBaselineSamples[anchor.identifier] = LiDARMeshGeometry.sampledWorldPositions(from: anchor, step: 5)
         ingestMeshBaseline(anchor)
         let keepForBaro = barometerKeepsMesh
@@ -1172,8 +1167,10 @@ private struct PlacedPinRecord {
 
 private final class PersistentMeshChunk {
     let root = Entity()
-    let solid = ModelEntity()
-    let wire = ModelEntity()
+    let solid = Entity()
+    let wire = Entity()
+    private var solidParts: [(entity: ModelEntity, color: UIColor)] = []
+    private var wireParts: [(entity: ModelEntity, color: UIColor)] = []
 
     init() {
         root.name = "rp-mesh"
@@ -1181,6 +1178,23 @@ private final class PersistentMeshChunk {
         wire.name = "rp-mesh"
         root.addChild(solid)
         root.addChild(wire)
+    }
+
+    func rebuild(from geometry: ARMeshGeometry) {
+        replaceParts(&solidParts, on: solid, with: LiDARMeshGeometry.rainbowSolidParts(from: geometry))
+        replaceParts(&wireParts, on: wire, with: LiDARMeshGeometry.rainbowWireframeParts(from: geometry))
+        if solidParts.isEmpty, let fallback = LiDARMeshGeometry.triangleMesh(from: geometry) {
+            let entity = ModelEntity(mesh: fallback, materials: [UnlitMaterial(color: UIColor(red: 0.18, green: 1.0, blue: 0.32, alpha: 1))])
+            entity.name = "rp-mesh"
+            solid.addChild(entity)
+            solidParts.append((entity, UIColor(red: 0.18, green: 1.0, blue: 0.32, alpha: 1)))
+        }
+        if wireParts.isEmpty, let fallback = LiDARMeshGeometry.wireframeMesh(from: geometry) {
+            let entity = ModelEntity(mesh: fallback, materials: [UnlitMaterial(color: UIColor(red: 0.12, green: 0.52, blue: 1.0, alpha: 1))])
+            entity.name = "rp-mesh"
+            wire.addChild(entity)
+            wireParts.append((entity, UIColor(red: 0.12, green: 0.52, blue: 1.0, alpha: 1)))
+        }
     }
 
     func apply(mode: MeshViewMode, opacity: Float, visible: Bool) {
@@ -1191,21 +1205,39 @@ private final class PersistentMeshChunk {
         case .wireframe:
             solid.isEnabled = false
             wire.isEnabled = true
-            var mat = UnlitMaterial(color: UIColor(red: 0.15, green: 1.0, blue: 0.85, alpha: CGFloat(o)))
-            mat.blending = .transparent(opacity: .init(floatLiteral: o))
-            wire.model?.materials = [mat]
+            restyle(wireParts, opacity: o)
         case .xrayGlow:
             solid.isEnabled = true
             wire.isEnabled = true
-            var fill = UnlitMaterial(color: UIColor(red: 0.55, green: 0.25, blue: 1.0, alpha: CGFloat(o * 0.38)))
-            fill.blending = .transparent(opacity: .init(floatLiteral: min(o * 0.38, 1)))
-            solid.model?.materials = [fill]
-            var glow = UnlitMaterial(color: UIColor(red: 0.35, green: 1.0, blue: 1.0, alpha: CGFloat(min(o + 0.2, 1))))
-            glow.blending = .transparent(opacity: .init(floatLiteral: min(o + 0.2, 1)))
-            wire.model?.materials = [glow]
+            restyle(solidParts, opacity: min(o * 0.38, 1))
+            restyle(wireParts, opacity: min(o + 0.2, 1))
         case .minimal:
             solid.isEnabled = false
             wire.isEnabled = false
+        }
+    }
+
+    private func replaceParts(
+        _ parts: inout [(entity: ModelEntity, color: UIColor)],
+        on parent: Entity,
+        with meshes: [LiDARColoredMeshPart]
+    ) {
+        for part in parts { part.entity.removeFromParent() }
+        parts.removeAll(keepingCapacity: true)
+        for mesh in meshes {
+            let entity = ModelEntity(mesh: mesh.mesh, materials: [UnlitMaterial(color: mesh.color)])
+            entity.name = "rp-mesh"
+            parent.addChild(entity)
+            parts.append((entity, mesh.color))
+        }
+    }
+
+    private func restyle(_ parts: [(entity: ModelEntity, color: UIColor)], opacity: Float) {
+        let o = min(max(opacity, 0.05), 1.0)
+        for part in parts {
+            var mat = UnlitMaterial(color: part.color.withAlphaComponent(CGFloat(o)))
+            mat.blending = .transparent(opacity: .init(floatLiteral: o))
+            part.entity.model?.materials = [mat]
         }
     }
 }

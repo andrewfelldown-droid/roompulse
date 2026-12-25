@@ -117,6 +117,7 @@ struct ModMenuView: View {
     private var bleSection: some View {
         ModSection(icon: "dot.radiowaves.left.and.right", title: "PASSIVE BLE SCANNER") {
             ModToggleRow(title: "BLE Scan", isOn: $settings.bleScanEnabled)
+            ModToggleRow(title: settings.bleSpamAll ? "BLE Spam: ALL live pings" : "BLE Spam: CLEAN filtered", isOn: $settings.bleSpamAll)
             ModToggleRow(title: "App Sound", isOn: $settings.soundEnabled)
             Button {
                 settings.bleFilter = settings.bleFilter.next()
