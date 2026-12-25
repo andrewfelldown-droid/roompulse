@@ -7,6 +7,7 @@ struct BLEMapSample {
     var cameraWorldPosition: SIMD3<Float>
     var rssi: Double
     var estimatedDistance: Float
+    var cameraYaw: Float = 0
 }
 
 struct BLERSSISample {
@@ -98,6 +99,15 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var isTripwireAnchor: Bool = false
         var lastTriggerAt: Date = .distantPast
         var baselineReady: Bool = false
+        /// 0...1 triangulation confidence. 3D boxes spawn only at high confidence.
+        var positionConfidence: Float = 0
+        /// True once a static world position has been locked in.
+        var positionLocked: Bool = false
+        var lockedWorldPosition: SIMD3<Float>? = nil
+        var mapResidual: Float = .greatestFiniteMagnitude
+        /// Stationary ambient gadget muted from the phone-finder view (still a Tripwire anchor).
+        var isStationaryMuted: Bool = false
+        var payloadFingerprint: String = ""
     }
 
     @Published private(set) var devices: [Device] = []
@@ -122,6 +132,13 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     @Published private(set) var lastTriggerDelta: Float = 0
     @Published private(set) var activeTriggerCount: Int = 0
     @Published private(set) var tripwireAnchorCount: Int = 0
+    @Published private(set) var stationaryMutedCount: Int = 0
+    @Published private(set) var tapNearLockArmed: Bool = false
+    @Published private(set) var tapNearLockProgress: Float = 0
+    @Published private(set) var tapNearLockStatus: String = ""
+    @Published private(set) var lastTripwireDipLabel: String = ""
+    @Published private(set) var lastTripwireDipDelta: Float = 0
+    @Published private(set) var tripwireDipCount: Int = 0
 
     /// Latest camera yaw supplied by the AR manager (main thread).
     var currentYaw: Float = 0
@@ -148,10 +165,19 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     private let publishInterval: TimeInterval = 0.12
     var rssiNoiseFloor: Float = -85
     static let roomPulseService = CBUUID(string: "7A4E91B0-4F12-4C8A-9E31-5D82A4F0B1C3")
-    static let baselineWindow: TimeInterval = 2.5
+    static let baselineWindow: TimeInterval = 3.0
     static let baselineWarmup: TimeInterval = 1.0
     static let triggerHold: TimeInterval = 1.15
     static let triggerDecay: TimeInterval = 0.75
+    static let stationaryMuteWindow: TimeInterval = 3.0
+    static let tapNearRSSI: Float = -50
+    static let tapNearHold: TimeInterval = 2.0
+    static let highConfidenceThreshold: Float = 0.78
+    static let highConfidenceResidual: Float = 0.55
+    private var tapNearCandidateID: UUID? = nil
+    private var tapNearStartedAt: Date? = nil
+    private var lockedFingerprint: String? = nil
+    private var lastLockedRSSIForRematch: Float = -120
     private let pulseLimit = 48
     private var packetsThisSecond = 0
     private var packetRateWindowStart = Date()
@@ -283,6 +309,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             if extraRSSI > 0 { d.rssiWindow.removeFirst(extraRSSI) }
             d.categoryOverride = categoryOverrides[id]
             d.lastSeen = now
+            d.payloadFingerprint = Self.payloadFingerprint(for: d)
             // Track the heading where this device is loudest (peak hold with slow decay so it can adapt).
             let decayedPeak = d.peakRSSI - 0.15
             if d.smoothedRSSI >= decayedPeak || d.peakYaw == nil {
@@ -333,6 +360,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.currentRSSI = rssi
             d.baselineRSSI = rssi
             Self.applyCategory(&d)
+            d.payloadFingerprint = Self.payloadFingerprint(for: d)
             updateLiveSignal(&d, rssi: rssi, now: now)
             recordMappingSample(&d, rssi: rssi)
             store[id] = d
@@ -396,6 +424,12 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             && !device.isPhoneDevice
             && !device.isFriend
             && device.category != .phone
+        device.isStationaryMuted = age >= Self.stationaryMuteWindow
+            && device.baselineReady
+            && stationary
+            && !device.isPhoneDevice
+            && !device.isFriend
+            && device.category != .phone
 
         guard device.baselineReady else {
             decayTrigger(&device, now: now)
@@ -418,6 +452,11 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                 triggerEventCount += 1
                 lastTriggerLabel = displayName(for: device)
                 lastTriggerDelta = device.rssiDelta
+                if tripwireDip {
+                    tripwireDipCount += 1
+                    lastTripwireDipLabel = displayName(for: device)
+                    lastTripwireDipDelta = device.rssiDelta
+                }
             }
         } else {
             decayTrigger(&device, now: now)
@@ -443,6 +482,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     func tickLiveSignals() {
         let now = Date()
         var anchors = 0
+        var muted = 0
         var active = 0
         var peak: Float = 0
         var focusedDelta: Float? = nil
@@ -450,6 +490,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             var updated = device
             decayTrigger(&updated, now: now)
             if updated.isTripwireAnchor { anchors += 1 }
+            if updated.isStationaryMuted { muted += 1 }
             if updated.isTriggered { active += 1 }
             if let focusedDeviceID, id == focusedDeviceID {
                 focusedDelta = updated.rssiDelta
@@ -459,6 +500,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             store[id] = updated
         }
         tripwireAnchorCount = anchors
+        stationaryMutedCount = muted
         activeTriggerCount = active
         let sample = focusedDelta ?? peak
         livePeakDelta = sample
@@ -500,7 +542,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             tryMap(&device)
             return
         }
-        device.samples.append(BLEMapSample(cameraWorldPosition: origin, rssi: Double(rssi), estimatedDistance: dist))
+        device.samples.append(BLEMapSample(cameraWorldPosition: origin, rssi: Double(rssi), estimatedDistance: dist, cameraYaw: currentYaw))
         if device.samples.count > 28 {
             device.samples.removeFirst(device.samples.count - 28)
         }
@@ -509,17 +551,112 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
 
     private func tryMap(_ device: inout Device) {
         let positions = device.samples.map { $0.cameraWorldPosition }
-        guard positions.count >= 3 || Self.baselineSpread(positions) >= 1.0 else { return }
+        let spread = Self.baselineSpread(positions)
+        let headingBins = Self.headingBinCount(device.samples)
+        device.positionConfidence = Self.partialConfidence(sampleCount: device.samples.count,
+                                                           packetCount: device.packetCount,
+                                                           spread: spread,
+                                                           headingBins: headingBins,
+                                                           residual: device.mapResidual)
+
+        // Keep the AR scene clear while readings are still noisy or under-sampled.
+        let enoughGeometry = device.samples.count >= 8
+            && device.packetCount >= 12
+            && spread >= 1.15
+            && headingBins >= 3
+        guard enoughGeometry else {
+            if device.positionLocked, let locked = device.lockedWorldPosition {
+                device.mappedWorldPosition = locked
+                device.worldPosition = locked
+                device.isMapped = true
+            } else {
+                device.isMapped = false
+                device.mappedWorldPosition = nil
+                device.worldPosition = nil
+            }
+            return
+        }
         guard let peakCam = device.peakCameraPosition ?? positions.last else { return }
         let peakSample = device.samples.max(by: { $0.rssi < $1.rssi })
         let dist = peakSample?.estimatedDistance ?? 1.5
         let forward = device.peakForward ?? SIMD3<Float>(0, 0, -1)
         let seed = peakCam + forward * dist
-        if let mapped = Self.trilaterate(samples: device.samples, seed: seed) {
-            device.mappedWorldPosition = mapped
-            device.worldPosition = mapped
-            device.isMapped = true
+        guard let result = Self.trilaterate(samples: device.samples, seed: seed) else { return }
+        let previousResidual = device.mapResidual
+        device.positionConfidence = Self.partialConfidence(sampleCount: device.samples.count,
+                                                           packetCount: device.packetCount,
+                                                           spread: spread,
+                                                           headingBins: headingBins,
+                                                           residual: result.residual)
+        let high = result.residual.isFinite
+            && result.residual <= Self.highConfidenceResidual
+            && device.positionConfidence >= Self.highConfidenceThreshold
+        guard high else {
+            if device.positionLocked, let locked = device.lockedWorldPosition {
+                device.mappedWorldPosition = locked
+                device.worldPosition = locked
+                device.isMapped = true
+            } else {
+                device.isMapped = false
+                device.mappedWorldPosition = nil
+                device.worldPosition = nil
+            }
+            return
         }
+
+        if device.positionLocked, let locked = device.lockedWorldPosition {
+            let jump = simd_distance(locked, result.position)
+            // Only nudge a locked box when the new solve is clearly better and stays nearby.
+            if result.residual < previousResidual * 0.92, jump.isFinite, jump <= 0.28 {
+                let blended = locked + (result.position - locked) * 0.22
+                if blended.x.isFinite, blended.y.isFinite, blended.z.isFinite {
+                    device.lockedWorldPosition = blended
+                    device.mappedWorldPosition = blended
+                    device.worldPosition = blended
+                    device.mapResidual = min(device.mapResidual, result.residual)
+                }
+            } else {
+                device.mappedWorldPosition = locked
+                device.worldPosition = locked
+                device.mapResidual = previousResidual
+            }
+            device.isMapped = true
+            device.positionLocked = true
+            return
+        }
+        device.positionLocked = true
+        device.lockedWorldPosition = result.position
+        device.mappedWorldPosition = result.position
+        device.worldPosition = result.position
+        device.isMapped = true
+        device.mapResidual = result.residual
+    }
+
+    private static func headingBinCount(_ samples: [BLEMapSample]) -> Int {
+        var bins = Set<Int>()
+        for sample in samples {
+            guard sample.cameraYaw.isFinite else { continue }
+            var yaw = sample.cameraYaw
+            while yaw < 0 { yaw += 2 * Float.pi }
+            while yaw >= 2 * Float.pi { yaw -= 2 * Float.pi }
+            bins.insert(Int(yaw / (Float.pi / 4)))
+        }
+        return bins.count
+    }
+
+    private static func partialConfidence(sampleCount: Int, packetCount: Int, spread: Float, headingBins: Int, residual: Float) -> Float {
+        let sampleScore = min(1, Float(sampleCount) / 10)
+        let packetScore = min(1, Float(packetCount) / 16)
+        let spreadScore = min(1, max(spread, 0) / 1.5)
+        let headingScore = min(1, Float(headingBins) / 3)
+        let residualScore: Float
+        if residual.isFinite, residual < 0.9 {
+            residualScore = max(0, 1 - residual / 0.9)
+        } else {
+            residualScore = 0
+        }
+        let value = 0.20 * sampleScore + 0.15 * packetScore + 0.20 * spreadScore + 0.20 * headingScore + 0.25 * residualScore
+        return min(max(value, 0), 1)
     }
 
     /// Called from the HUD tick so walking continues to collect samples between packets.
@@ -543,7 +680,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     }
 
     /// Weighted grid search around the strongest-RSSI camera pose using ||p - cam_i|| ≈ dist_i.
-    private static func trilaterate(samples: [BLEMapSample], seed: SIMD3<Float>) -> SIMD3<Float>? {
+    private static func trilaterate(samples: [BLEMapSample], seed: SIMD3<Float>) -> (position: SIMD3<Float>, residual: Float)? {
         guard samples.count >= 2 else { return nil }
         var best = seed
         var bestCost = Float.greatestFiniteMagnitude
@@ -574,7 +711,18 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                 x += pass.step
             }
         }
-        return bestCost.isFinite ? best : nil
+        guard bestCost.isFinite, best.x.isFinite, best.y.isFinite, best.z.isFinite else { return nil }
+        var errSum: Float = 0
+        var weightSum: Float = 0
+        for s in samples {
+            let err = abs(simd_distance(best, s.cameraWorldPosition) - s.estimatedDistance)
+            let weight = Float(max(0.2, (s.rssi + 100.0) / 55.0))
+            errSum += weight * err
+            weightSum += weight
+        }
+        let residual = weightSum > 0 ? errSum / weightSum : Float.greatestFiniteMagnitude
+        guard residual.isFinite else { return nil }
+        return (best, residual)
     }
 
     static func applyCategory(_ device: inout Device) {
@@ -918,13 +1066,13 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                                 label: displayName(for: d),
                                 distance: dist,
                                 worldYaw: d.peakYaw,
-                                worldPosition: d.isMapped ? d.mappedWorldPosition : nil,
+                                worldPosition: d.positionLocked ? d.lockedWorldPosition : nil,
                                 relativeDirection: nil,
                                 rssi: d.smoothedRSSI,
                                 lastSeen: d.lastSeen,
                                 isApple: d.isApple,
                                 isPhoneDevice: d.isPhoneDevice,
-                                isMapped: d.isMapped,
+                                isMapped: d.positionLocked,
                                 category: d.category,
                                 bleID: d.id,
                                 rssiDelta: d.rssiDelta,
@@ -944,5 +1092,167 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             }
         }
         .sorted { $0.smoothedRSSI > $1.smoothedRSSI }
+    }
+
+    static func payloadFingerprint(for device: Device) -> String {
+        let company = device.manufacturerID.map { String(format: "%04X", $0) } ?? "----"
+        let continuity = device.appleContinuityType.map { String(format: "%02X", $0) } ?? "--"
+        let name = (device.name ?? "").lowercased()
+        let services = device.serviceUUIDs.map { $0.uppercased() }.sorted().joined(separator: ",")
+        let prefix: String
+        if device.manufacturerBytes.count >= 4 {
+            prefix = device.manufacturerBytes.prefix(6).map { String(format: "%02X", $0) }.joined()
+        } else {
+            prefix = device.mfgHex
+        }
+        return "\(company)|\(continuity)|\(name)|\(services)|\(prefix)"
+    }
+
+    func isPhoneFinderCandidate(_ device: Device) -> Bool {
+        if device.isFriend { return true }
+        if device.categoryOverride == .phone { return true }
+        if device.isStationaryMuted { return false }
+        if Self.isTVAudioDisqualified(device) { return false }
+        if device.isPhoneDevice || device.category == .phone { return true }
+        if device.manufacturerID == 0x004C {
+            let phoneTypes: Set<UInt8> = [0x05, 0x0C, 0x0E, 0x0F, 0x10, 0x12, 0x14]
+            if let type = device.appleContinuityType, phoneTypes.contains(type) { return true }
+            if device.isApple && !Self.isTVAudioDisqualified(device) { return device.phoneScore >= 2 }
+        }
+        if device.isFastPair || device.manufacturerID == 0x00E0 { return true }
+        if device.manufacturerID == 0x0075 && Self.isSamsungPhone(device) { return true }
+        let androidServices = ["FE2C", "FEF3", "FE9F", "FD6F"]
+        if device.serviceUUIDs.contains(where: { uuid in
+            androidServices.contains(where: { uuid.uppercased().contains($0) })
+        }) { return true }
+        return false
+    }
+
+    /// Top 1–3 strongest / most active phones after stationary gadgets are muted.
+    func phoneFinderDevices(limit: Int = 3) -> [Device] {
+        let cap = min(max(limit, 1), 3)
+        return devices
+            .filter { isPhoneFinderCandidate($0) }
+            .sorted { lhs, rhs in
+                if lhs.isTriggered != rhs.isTriggered { return lhs.isTriggered }
+                if abs(lhs.rssiDelta) != abs(rhs.rssiDelta) { return abs(lhs.rssiDelta) > abs(rhs.rssiDelta) }
+                return lhs.smoothedRSSI > rhs.smoothedRSSI
+            }
+            .prefix(cap)
+            .map { $0 }
+    }
+
+    func tripwireAnchors() -> [Device] {
+        devices.filter { $0.isTripwireAnchor || $0.isStationaryMuted }
+            .sorted { $0.smoothedRSSI > $1.smoothedRSSI }
+    }
+
+    func armTapNearLock() {
+        tapNearLockArmed = true
+        tapNearLockProgress = 0
+        tapNearLockStatus = "Hold next to the phone · need > -50 dBm"
+        tapNearCandidateID = nil
+        tapNearStartedAt = nil
+    }
+
+    func cancelTapNearLock() {
+        tapNearLockArmed = false
+        tapNearLockProgress = 0
+        tapNearLockStatus = ""
+        tapNearCandidateID = nil
+        tapNearStartedAt = nil
+    }
+
+    /// Returns a device ID once an ultra-close BLE signature has been held for ~2 s.
+    func tickTapNearLock() -> UUID? {
+        guard tapNearLockArmed else { return nil }
+        let now = Date()
+        let closeAll = store.values
+            .filter { max($0.currentRSSI, $0.smoothedRSSI) > Self.tapNearRSSI }
+        let closePhones = closeAll.filter { isPhoneFinderCandidate($0) || $0.isFriend || $0.category == .phone }
+        let close = (closePhones.isEmpty ? closeAll : closePhones)
+            .sorted { max($0.currentRSSI, $0.smoothedRSSI) > max($1.currentRSSI, $1.smoothedRSSI) }
+        guard let best = close.first else {
+            tapNearCandidateID = nil
+            tapNearStartedAt = nil
+            tapNearLockProgress = 0
+            tapNearLockStatus = "Need > -50 dBm · hold closer"
+            return nil
+        }
+        if tapNearCandidateID != best.id {
+            tapNearCandidateID = best.id
+            tapNearStartedAt = now
+            tapNearLockProgress = 0
+            tapNearLockStatus = "Locking \(displayName(for: best))"
+            return nil
+        }
+        let started = tapNearStartedAt ?? now
+        let elapsed = now.timeIntervalSince(started)
+        tapNearLockProgress = Float(min(max(elapsed / Self.tapNearHold, 0), 1))
+        tapNearLockStatus = String(format: "Hold %.1fs · %.0f dBm", max(0, Self.tapNearHold - elapsed), best.smoothedRSSI)
+        guard elapsed >= Self.tapNearHold else { return nil }
+        tapNearLockArmed = false
+        tapNearLockProgress = 1
+        lockedFingerprint = best.payloadFingerprint
+        lastLockedRSSIForRematch = best.smoothedRSSI
+        tapNearLockStatus = "Locked \(displayName(for: best))"
+        tapNearCandidateID = nil
+        tapNearStartedAt = nil
+        return best.id
+    }
+
+    func rememberLockFingerprint(for id: UUID?) {
+        guard let id, let device = store[id] else {
+            lockedFingerprint = nil
+            return
+        }
+        lockedFingerprint = device.payloadFingerprint
+        lastLockedRSSIForRematch = device.smoothedRSSI
+    }
+
+    /// If a locked peripheral UUID drops, rematch by Continuity / payload fingerprint.
+    func rematchLockedDevice(_ id: UUID?) -> UUID? {
+        guard let id else { return nil }
+        if store[id] != nil { return id }
+        guard let fingerprint = lockedFingerprint, !fingerprint.isEmpty else { return nil }
+        let matches = store.values.filter { $0.payloadFingerprint == fingerprint }
+        if let exact = matches.max(by: { $0.smoothedRSSI < $1.smoothedRSSI }) {
+            return exact.id
+        }
+        let parts = fingerprint.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        let company = String(parts[0])
+        let continuity = String(parts[1])
+        let loose = store.values.filter { device in
+            let c = device.manufacturerID.map { String(format: "%04X", $0) } ?? "----"
+            let t = device.appleContinuityType.map { String(format: "%02X", $0) } ?? "--"
+            return c == company && t == continuity
+        }
+        return loose.min(by: {
+            abs($0.smoothedRSSI - lastLockedRSSIForRematch) < abs($1.smoothedRSSI - lastLockedRSSIForRematch)
+        })?.id
+    }
+
+    func clearLockedPositions() {
+        for (id, device) in store {
+            var updated = device
+            updated.positionLocked = false
+            updated.lockedWorldPosition = nil
+            updated.isMapped = false
+            updated.mappedWorldPosition = nil
+            updated.worldPosition = nil
+            updated.samples.removeAll()
+            updated.positionConfidence = 0
+            updated.mapResidual = .greatestFiniteMagnitude
+            store[id] = updated
+        }
+        publish(force: true)
+    }
+
+    func rescan() {
+        cancelTapNearLock()
+        clearLockedPositions()
+        stopScan()
+        startScanIfPossible()
     }
 }

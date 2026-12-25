@@ -72,4 +72,12 @@ open RoomPulse.xcodeproj
 - Startup stays quiet: packets are scored in the background, the main screen shows a Scanning indicator plus a live dBm delta pulse line, and devices appear on the AR view / radar only when they trigger or when you lock a target. **LOCK TARGET** opens a picker; Unlock returns to smart filtering. **DEVICES** still opens the full lab list.
 - **Tripwire Mode** baselines stationary ambient BLE devices and watches for body-absorption dips (about 2–6 dBm, scaled by Sensitivity), flashing red only when a tripwire trips.
 
+## Build 3
+
+- **Sure + static 3D BLE boxes**: the AR scene stays clear while BLE positions are still noisy. A device gets a locked 3D box only after high position confidence (enough live RSSI samples, multiple camera angles, and low triangulation residual). After lock, the box stays anchored and only nudges if confidence genuinely improves. **Clear** / rescan releases the locks.
+- **25-device phone isolation**: after a ~3 s baseline, stationary gadgets (TVs, plugs, speakers, routers) are muted from the phone-finder view and kept as Tripwire anchors. The finder ranks the top 1–3 Apple Continuity (`0x004C`) / Android phones with a Hot / Cold bar. **Tap-Near Lock** holds for ~2 s on an ultra-close `> -50 dBm` signature and tracks that phone by Continuity / payload fingerprint.
+- **Tripwire tab**: dedicated HUD tab with live stationary-anchor status, red body-absorption dip triggers, sensitivity, and the dBm delta pulse line.
+- **Barometer room view**: the scanned LiDAR mesh stays visible. Pressure / movement events drop a fading 3D after-image trail through the room.
+- **PULSE tab**: sits to the right of the existing RADAR scanner tab. Left pane is a live BLE heartbeat ECG (red on trigger). Right pane is a live barometer movement monitor, shown over the scanned room.
+
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.
