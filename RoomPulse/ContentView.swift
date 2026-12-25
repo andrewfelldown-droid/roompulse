@@ -47,6 +47,9 @@ final class AppModel: ObservableObject {
     var autoMagMarkers: Bool { settings.autoPinMagMarkers }
     @Published var reticles: [ReticleItem] = []
     @Published var blips: [RadarBlip] = []
+    @Published var motionBlips: [RadarBlip] = []
+    @Published var motionRadarTriggered = false
+    @Published var motionRadarFooter = "--.-m"
     @Published var targets: [SensorTarget] = []
     @Published var lockedTargetID: String? = nil
     @Published var lockedDeviceID: UUID? = nil
@@ -63,6 +66,10 @@ final class AppModel: ObservableObject {
     private var lastSeenPressureSpike = false
     private var lastSeenMicroPulseCount = 0
     private var lastSeenTriggerEventCount = 0
+    private var lastLidarRange: Float? = nil
+    private var lastSonarRange: Float? = nil
+    private var lastFusionRange: Float? = nil
+    private var motionContacts: [String: MotionRadarContact] = [:]
     private var lastHapticAt = Date.distantPast
     private let triggerHaptic = UIImpactFeedbackGenerator(style: .heavy)
 
@@ -321,6 +328,7 @@ final class AppModel: ObservableObject {
             ar.syncBLEMarkers([])
             wallArrowAngle = nil
             handleRound2Events()
+            refreshMotionRadar()
             return
         }
         let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
@@ -431,6 +439,7 @@ final class AppModel: ObservableObject {
         updateWallArrow(reticles: newReticles, center: center, aimedID: aimedID)
         tickProximityPing(aimedID: aimedID)
         handleRound2Events()
+        refreshMotionRadar()
     }
 
     private func updateWallArrow(reticles: [ReticleItem], center: CGPoint, aimedID: String?) {
@@ -610,6 +619,105 @@ final class AppModel: ObservableObject {
         triggerHaptic.impactOccurred(intensity: 1.0)
         triggerHaptic.prepare()
     }
+
+    /// Non-BLE movement radar: barometer, LiDAR, sonar, magnetometer, and fused range.
+    private func refreshMotionRadar() {
+        let now = Date()
+        let cam = ar.cameraTransform
+        var triggered = false
+
+        if settings.barometerEnabled {
+            let mag = abs(env.microDeltaPa)
+            let pulse = env.microPulseActive || env.pressureSpike
+            if pulse || mag >= env.microSensitivityPa * 0.55 {
+                triggered = triggered || pulse
+                let dist = Float(min(max(1.1 + mag / 8.0, 0.8), 6.0))
+                upsertMotionContact(id: "baro",
+                                    distance: dist,
+                                    bearing: 0.18,
+                                    triggered: pulse,
+                                    level: Float(min(max(mag / 12.0, 0.2), 1)),
+                                    hold: pulse ? 2.2 : 1.1,
+                                    now: now)
+            }
+        }
+
+        if let lidar = ar.centerWallDistance, lidar.isFinite, lidar > 0.15 {
+            var bearing: Float = 0
+            if let world = ar.centerWallWorldPosition {
+                bearing = SensorMath.relativeBearing(to: world, camera: cam)
+            }
+            let jumped = lastLidarRange.map { abs(lidar - $0) > 0.10 } ?? false
+            if jumped { triggered = true }
+            upsertMotionContact(id: "lidar",
+                                distance: lidar,
+                                bearing: bearing.isFinite ? bearing : 0,
+                                triggered: jumped,
+                                level: jumped ? 0.9 : 0.25,
+                                hold: jumped ? 2.0 : 0.45,
+                                now: now)
+            lastLidarRange = lidar
+        }
+
+        if sonarOn, let sonarRange = sonar.estimatedDistanceMeters, sonarRange.isFinite, sonarRange > 0.15 {
+            let jumped = lastSonarRange.map { abs(sonarRange - $0) > 0.16 } ?? false
+            if jumped { triggered = true }
+            upsertMotionContact(id: "sonar",
+                                distance: sonarRange,
+                                bearing: -0.22,
+                                triggered: jumped,
+                                level: jumped ? 0.85 : 0.3,
+                                hold: jumped ? 2.0 : 0.5,
+                                now: now)
+            lastSonarRange = sonarRange
+        }
+
+        if let fused = fusion.fusedRangeMeters, fused.isFinite, fused > 0.15 {
+            let jumped = lastFusionRange.map { abs(fused - $0) > 0.12 } ?? false
+            if jumped || fusion.rangeDiverged { triggered = true }
+            upsertMotionContact(id: "fusion",
+                                distance: fused,
+                                bearing: 0.08,
+                                triggered: jumped || fusion.rangeDiverged,
+                                level: (jumped || fusion.rangeDiverged) ? 0.8 : 0.22,
+                                hold: (jumped || fusion.rangeDiverged) ? 1.8 : 0.4,
+                                now: now)
+            lastFusionRange = fused
+        }
+
+        if env.magnetometerEnabled && env.magneticAnomaly {
+            triggered = true
+            upsertMotionContact(id: "mag",
+                                distance: 2.4,
+                                bearing: -0.55,
+                                triggered: true,
+                                level: Float(min(max(abs(env.magneticDeltaUT) / 40.0, 0.35), 1)),
+                                hold: 1.6,
+                                now: now)
+        }
+
+        motionContacts = motionContacts.filter { now < $0.value.expires }
+        motionBlips = motionContacts.values.map(\.blip).sorted { $0.distance < $1.distance }
+        motionRadarTriggered = triggered || motionBlips.contains(where: { $0.isTriggered })
+        if let nearest = motionBlips.map(\.distance).filter({ $0.isFinite }).min() {
+            motionRadarFooter = String(format: "%.1fm", nearest)
+        } else if settings.barometerEnabled {
+            motionRadarFooter = String(format: "%+.1fPa", env.microDeltaPa)
+        } else {
+            motionRadarFooter = "--.-m"
+        }
+    }
+
+    private func upsertMotionContact(id: String, distance: Float, bearing: Float, triggered: Bool, level: Float, hold: TimeInterval, now: Date) {
+        guard distance.isFinite, bearing.isFinite else { return }
+        let blip = RadarBlip(id: id, kind: .ble, distance: distance, bearing: bearing, isPhoneDevice: false, isLocked: false, isTriggered: triggered, triggerLevel: min(max(level, 0), 1))
+        motionContacts[id] = MotionRadarContact(blip: blip, expires: now.addingTimeInterval(hold))
+    }
+}
+
+private struct MotionRadarContact {
+    let blip: RadarBlip
+    let expires: Date
 }
 
 
@@ -624,10 +732,12 @@ struct ContentView: View {
     @State private var showLockPicker = false
     @State private var fusionOpen = false
     @State private var telemetryOpen = false
-    @State private var radarOpen = true
+    @State private var radarOpen = false
     @State private var toolsOpen = false
     @State private var tripwireOpen = false
-    @State private var pulseOpen = false
+    @State private var phonesOpen = false
+    @State private var baroRadarOpen = false
+    @State private var motionHeartbeatExpanded = false
     private let refresh = Timer.publish(every: 1.0 / 15.0, on: .main, in: .common).autoconnect()
     private let tabSpring = Animation.spring(response: 0.32, dampingFraction: 0.82)
 
@@ -654,8 +764,6 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
-                liveBLEStatusStrip
-                phoneFinderPanel
                 if model.lockedDeviceID != nil {
                     lockedTargetPill
                 }
@@ -775,30 +883,24 @@ struct ContentView: View {
                         withAnimation(tabSpring) { tripwireOpen.toggle() }
                     }
                     if tripwireOpen {
+                        liveBLEStatusStrip
+                            .transition(.move(edge: .top).combined(with: .opacity))
                         tripwirePanel
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
+                    HUDTabPill(title: "PHONES", expanded: phonesOpen) {
+                        withAnimation(tabSpring) { phonesOpen.toggle() }
+                    }
+                    if phonesOpen {
+                        phoneFinderPanel
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .frame(maxWidth: 360, alignment: .leading)
                 Spacer(minLength: 0)
             }
 
             Spacer(minLength: 0)
-
-            if pulseOpen {
-                PulseScannerView(
-                    bleSamples: model.ble.deltaPulse,
-                    bleTriggered: model.ble.activeTriggerCount > 0,
-                    blePeakDelta: model.ble.livePeakDelta,
-                    packetRate: model.ble.packetRate,
-                    baroSamples: model.env.microHistoryPa,
-                    baroDeltaPa: model.env.microDeltaPa,
-                    baroPulse: model.env.microPulseActive,
-                    baroSpike: model.env.pressureSpike,
-                    baroEventCount: model.env.microPulseEventCount,
-                    afterImageActive: model.env.microPulseActive || model.env.pressureSpike
-                )
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
 
             HStack(alignment: .bottom, spacing: 8) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -813,10 +915,20 @@ struct ContentView: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    HUDTabPill(title: "PULSE", expanded: pulseOpen) {
+                    if baroRadarOpen {
+                        HeartbeatSensorView(blips: model.motionBlips, soundEnabled: model.soundEnabled, expanded: $motionHeartbeatExpanded,
+                                            maxRangeMeters: model.settings.radarMaxRangeM,
+                                            sweepSpeed: model.settings.radarSweepSpeed,
+                                            title: "BARO HB",
+                                            style: .motion,
+                                            triggered: model.motionRadarTriggered,
+                                            footerText: model.motionRadarFooter)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    HUDTabPill(title: "BARO HB", expanded: baroRadarOpen) {
                         withAnimation(tabSpring) {
-                            let next = !pulseOpen
-                            pulseOpen = next
+                            let next = !baroRadarOpen
+                            baroRadarOpen = next
                             model.setPulseScannerOpen(next)
                         }
                     }

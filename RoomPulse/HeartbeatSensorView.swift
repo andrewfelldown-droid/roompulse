@@ -61,6 +61,11 @@ struct RadarBlip: Identifiable {
     var triggerLevel: Float = 0
 }
 
+enum HeartbeatRadarStyle {
+    case ble
+    case motion
+}
+
 /// Call of Duty style handheld heartbeat sensor.
 struct HeartbeatSensorView: View {
     let blips: [RadarBlip]
@@ -69,6 +74,10 @@ struct HeartbeatSensorView: View {
     /// Round 4 mod settings.
     var maxRangeMeters: Double = 12.0
     var sweepSpeed: Double = 1.0
+    var title: String = "HB SENSOR"
+    var style: HeartbeatRadarStyle = .ble
+    var triggered: Bool = false
+    var footerText: String? = nil
 
     /// Seconds per full sweep at speed 1.0.
     private let baseSweepPeriod: Double = 2.0
@@ -80,18 +89,30 @@ struct HeartbeatSensorView: View {
     @State private var lastPing: Date = .distantPast
 
     private var size: CGFloat { expanded ? 250 : 150 }
+    private var phosphor: Color {
+        switch style {
+        case .ble: return Color(red: 0.25, green: 1.0, blue: 0.55)
+        case .motion: return Color(red: 0.35, green: 0.92, blue: 1.0)
+        }
+    }
+    private var triggerRed: Color { Color(red: 1.0, green: 0.13, blue: 0.20) }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let sweep = (t.truncatingRemainder(dividingBy: sweepPeriod)) / sweepPeriod * 2 * Double.pi
+            let flash = triggered ? (0.45 + 0.55 * abs(sin(t * 8))) : 0
             ZStack {
                 RoundedRectangle(cornerRadius: 14)
                     .fill(LinearGradient(colors: [Color(red: 0.02, green: 0.08, blue: 0.05),
                                                   Color(red: 0.0, green: 0.03, blue: 0.03)],
                                          startPoint: .top, endPoint: .bottom))
+                if triggered {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(triggerRed.opacity(0.18 * flash))
+                }
                 RoundedRectangle(cornerRadius: 14)
-                    .stroke(Color.green.opacity(0.7), lineWidth: 1.5)
+                    .stroke((triggered ? triggerRed : phosphor).opacity(triggered ? 0.95 : 0.7), lineWidth: triggered ? 2.0 : 1.5)
 
                 Canvas { ctx, canvasSize in
                     drawRadar(ctx: ctx, canvasSize: canvasSize, sweep: sweep, now: timeline.date)
@@ -100,19 +121,19 @@ struct HeartbeatSensorView: View {
 
                 VStack {
                     HStack {
-                        Text("HB SENSOR")
+                        Text(title)
                             .font(.system(size: expanded ? 11 : 8, weight: .bold, design: .monospaced))
-                            .foregroundColor(.green.opacity(0.9))
+                            .foregroundColor((triggered ? triggerRed : phosphor).opacity(0.95))
                         Spacer()
-                        Text("\(blips.count)")
+                        Text(triggered ? "TRIG" : "\(blips.count)")
                             .font(.system(size: expanded ? 11 : 8, weight: .bold, design: .monospaced))
-                            .foregroundColor(.green.opacity(0.9))
+                            .foregroundColor((triggered ? triggerRed : phosphor).opacity(0.95))
                     }
                     Spacer()
                     HStack {
-                        Text(nearestText)
+                        Text(footerText ?? nearestText)
                             .font(.system(size: expanded ? 16 : 11, weight: .heavy, design: .monospaced))
-                            .foregroundColor(Color(red: 0.6, green: 1.0, blue: 0.7))
+                            .foregroundColor(triggered ? triggerRed : phosphor.opacity(0.95))
                         Spacer()
                     }
                 }
@@ -160,7 +181,7 @@ struct HeartbeatSensorView: View {
     private func drawRadar(ctx: GraphicsContext, canvasSize: CGSize, sweep: Double, now: Date) {
         let c = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
         let radius = min(canvasSize.width, canvasSize.height) / 2 - 4
-        let phosphor = Color(red: 0.25, green: 1.0, blue: 0.55)
+        let phosphor = self.phosphor
 
         // Range rings: 1/5, 1/2 and full max range (mod menu radar range).
         let mr = maxRange
@@ -239,10 +260,19 @@ struct HeartbeatSensorView: View {
                 dia.closeSubpath()
                 ctx.fill(dia, with: .color(color))
             case .appleBLE, .ble:
-                let hot = b.isTriggered || b.isPhoneDevice
+                let hot = b.isTriggered || (style == .ble && b.isPhoneDevice)
                 let s: CGFloat = hot ? (expanded ? 8 : 6) : (expanded ? 5 : 3.5)
                 let triggerBoost = CGFloat(min(max(b.triggerLevel, 0), 1))
-                let color: Color = b.isTriggered ? Color(red: 1.0, green: 0.133, blue: 0.20) : (hot ? Color(red: 1.0, green: 0.133, blue: 0.20) : Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.7))
+                let color: Color
+                if b.isTriggered {
+                    color = Color(red: 1.0, green: 0.133, blue: 0.20)
+                } else if style == .motion {
+                    color = phosphor
+                } else if hot {
+                    color = Color(red: 1.0, green: 0.133, blue: 0.20)
+                } else {
+                    color = Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.7)
+                }
                 let haloR = s * (2 + CGFloat(pulse) + triggerBoost)
                 ctx.fill(Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
                          with: .color(color.opacity(hot ? 0.28 + 0.5 * glow : 0.08 + 0.2 * glow)))

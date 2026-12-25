@@ -398,6 +398,8 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         guard let hit = centerRayHit() else { return false }
         guard hit.position.x.isFinite, hit.position.y.isFinite, hit.position.z.isFinite else { return false }
         if automatic {
+            // Keep auto pins on scanned surfaces, never as huge blobs in front of the lens.
+            if hit.distance < 0.75 { return false }
             switch kind {
             case .mag:
                 if Date().timeIntervalSince(lastAutoMarkerTime) < 1.5 { return false }
@@ -663,27 +665,21 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
 
     // MARK: - Barometer movement after-image
 
-    /// Drops a short fading ghost/ripple trail in the scanned room when a pressure wave fires.
+    /// Drops a small fading ping on the scanned room surface when a pressure wave fires.
+    /// After-images stay in world space on LiDAR hits and never spawn as camera-filling blobs.
     func placeBaroAfterImage(cameraTransform: simd_float4x4, intensity: Float) {
         let origin = SensorMath.cameraPosition(cameraTransform)
-        var forward = SensorMath.cameraForward(cameraTransform)
         guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return }
-        let len = simd_length(forward)
-        guard len > 1e-4 else { return }
-        forward /= len
-        let strength = min(max(intensity, 0.15), 1)
-        let hit = centerRayHit()?.position
-        let count = 5
-        for i in 0..<count {
-            let t = Float(i) / Float(max(count - 1, 1))
-            var point = origin + forward * (0.45 + t * 1.6)
-            if let hit, hit.x.isFinite {
-                point = origin + (hit - origin) * (0.25 + t * 0.7)
-            }
-            point.y += 0.04 * sin(t * Float.pi)
-            guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { continue }
-            spawnBaroTrailNode(at: point, intensity: strength * (1 - t * 0.35), delay: TimeInterval(i) * 0.08)
-        }
+        guard let hit = centerRayHit(),
+              hit.position.x.isFinite, hit.position.y.isFinite, hit.position.z.isFinite,
+              hit.distance.isFinite, hit.distance >= 0.85 else { return }
+        let strength = min(max(intensity, 0.15), 0.72)
+        let delta = origin - hit.position
+        let len = simd_length(delta)
+        let toCam = len > 1e-4 ? delta / len : SIMD3<Float>(0, 0, 1)
+        let point = hit.position + toCam * 0.025
+        guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { return }
+        spawnBaroTrailNode(at: point, intensity: strength, delay: 0)
         tickBaroAfterImages()
     }
 
@@ -699,8 +695,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             let remain = min(max(Float(1 - age / node.lifetime), 0), 1)
             let alpha = max(0, node.baseAlpha * remain * remain)
             applyBaroTrailOpacity(node.entity, alpha: alpha)
-            let scale = 1 + Float(age) * 0.18
-            node.entity.scale = SIMD3<Float>(repeating: scale)
+            node.entity.scale = SIMD3<Float>(repeating: 1)
             kept.append(node)
         }
         baroTrails = kept
@@ -712,21 +707,16 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func spawnBaroTrailNode(at position: SIMD3<Float>, intensity: Float, delay: TimeInterval) {
-        let radius: Float = 0.07 + 0.08 * intensity
-        let alpha = 0.22 + 0.28 * intensity
+        let radius: Float = 0.022 + 0.014 * intensity
+        let alpha = 0.10 + 0.10 * intensity
         let color = UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: CGFloat(alpha))
         var core = UnlitMaterial(color: color)
         core.blending = .transparent(opacity: .init(floatLiteral: alpha))
         let node = ModelEntity(mesh: MeshResource.generateSphere(radius: radius), materials: [core])
         node.name = "rp-baro"
         node.position = position
-        var haloMat = UnlitMaterial(color: UIColor(red: 0.85, green: 0.45, blue: 1.0, alpha: CGFloat(alpha * 0.45)))
-        haloMat.blending = .transparent(opacity: .init(floatLiteral: alpha * 0.45))
-        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: radius * 1.55), materials: [haloMat])
-        halo.name = "rp-baro"
-        node.addChild(halo)
         baroAnchor.addChild(node)
-        baroTrails.append(BaroTrailNode(entity: node, born: Date().addingTimeInterval(delay), lifetime: 3.6, baseAlpha: alpha))
+        baroTrails.append(BaroTrailNode(entity: node, born: Date().addingTimeInterval(delay), lifetime: 1.6, baseAlpha: alpha))
         if baroTrails.count > maxBaroTrails {
             baroTrails.removeFirst().entity.removeFromParent()
         }
@@ -737,12 +727,6 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         var core = UnlitMaterial(color: UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: CGFloat(a)))
         core.blending = .transparent(opacity: .init(floatLiteral: a))
         entity.model?.materials = [core]
-        if let halo = entity.children.first as? ModelEntity {
-            let h = a * 0.45
-            var mat = UnlitMaterial(color: UIColor(red: 0.85, green: 0.45, blue: 1.0, alpha: CGFloat(h)))
-            mat.blending = .transparent(opacity: .init(floatLiteral: h))
-            halo.model?.materials = [mat]
-        }
     }
 }
 

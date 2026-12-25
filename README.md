@@ -80,4 +80,10 @@ open RoomPulse.xcodeproj
 - **Barometer room view**: the scanned LiDAR mesh stays visible. Pressure / movement events drop a fading 3D after-image trail through the room.
 - **PULSE tab**: sits to the right of the existing RADAR scanner tab. Left pane is a live BLE heartbeat ECG (red on trigger). Right pane is a live barometer movement monitor, shown over the scanned room.
 
+## Build 4
+
+- **Collapsed HUD tabs**: TRIGGER / tripwire controls live in the **TRIPWIRE** tab, phone finder lives in **PHONES**, and every panel starts closed. The live AR camera view stays open with only the top bar and tab pills.
+- **Dual heartbeat radars**: bottom-left **RADAR** still opens the BLE **HB SENSOR**. Bottom **BARO HB** opens a matching circular radar in the bottom-right for barometer, LiDAR, sonar, magnetometer, and fused-range movement, with sweep, rings, after-image pings, and a red flash on spikes.
+- **Clear camera view**: barometer after-images are small world-space pings on scanned surfaces. They no longer spawn as giant translucent blobs in front of the lens.
+
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.
