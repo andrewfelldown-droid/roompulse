@@ -2,6 +2,7 @@ import SwiftUI
 import ARKit
 import Combine
 import simd
+import UIKit
 
 struct ReticleItem: Identifiable {
     let id: String
@@ -56,6 +57,7 @@ final class AppModel: ObservableObject {
     private var lastLockedRSSI: Float? = nil
     private var lastProximityPingAt: Date = .distantPast
     private var lastSeenPressureSpike = false
+    private var lastSeenMicroPulseCount = 0
 
     private var started = false
 
@@ -114,6 +116,7 @@ final class AppModel: ObservableObject {
 
         env.anomalyThresholdUT = Float(s.magAnomalyThresholdUT)
         env.spikeThresholdKPa = Float(s.baroSpikeThresholdKPa)
+        env.microSensitivityPa = s.microSensitivityPa
         env.setMagnetometerEnabled(s.magnetometerEnabled)
         env.setBarometerEnabled(s.barometerEnabled)
 
@@ -468,6 +471,10 @@ final class AppModel: ObservableObject {
             ar.dropGravityMarker(automatic: true)
         }
         lastSeenPressureSpike = env.pressureSpike
+        if env.microPulseEventCount != lastSeenMicroPulseCount {
+            lastSeenMicroPulseCount = env.microPulseEventCount
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
         // Round 3: RF heatmap intensity + distance-gated cloud placement.
         rf.updateIntensity(devices: bleOn ? ble.devices : [], scanning: bleOn && ble.enabled)
         rf.tick(cameraTransform: ar.cameraTransform, trackingNormal: ar.trackingText == "Tracking")
@@ -687,6 +694,10 @@ struct ContentView: View {
                     }
                     ToggleChip(title: model.autoMagMarkers ? "Auto MAG Mark" : "Manual MAG Mark", isOn: model.settings.autoPinMagMarkers) {
                         model.settings.autoPinMagMarkers.toggle()
+                    }
+                    ToggleChip(title: "Zero Baro", isOn: false) {
+                        model.env.rezeroMicroBaro()
+                        model.objectWillChange.send()
                     }
                     ToggleChip(title: "PIN MAG (\(model.ar.markerCount))", isOn: false) {
                         model.ar.dropMagneticMarker(automatic: false)
