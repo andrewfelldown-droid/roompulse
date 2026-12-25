@@ -96,6 +96,13 @@ open RoomPulse.xcodeproj
 ## Build 6
 
 - **One-tap BLE spam toggle**: a prominent **BLE: CLEAN** / **BLE: ALL** pill sits on the main HUD. CLEAN (default) keeps the filtered high-confidence static 3D markers and quiet startup. ALL disables that static/high-confidence filter so every live BLE device from `BLEScannerManager` renders immediately in 3D AR, HUD overlays, and the BLE radar.
-- **Rainbow LiDAR wireframe**: persisted room meshes stay visible through walls with scene-understanding occlusion still off. Wireframe triangles now render in vivid multi-color buckets from ARKit `ARMeshClassification` (floor, wall, ceiling, table, seat, door, window) and surface-normal rainbow hues, matching the iconic ARKit LiDAR look.
+- **Rainbow LiDAR wireframe**: Build 6 tried a custom CPU rainbow mesh. That path is removed in Build 7.
+
+## Build 7
+
+- **Native LiDAR wireframe restored**: Wireframe mode uses Apple's hardware-accelerated `ARView.debugOptions.showSceneUnderstanding` overlay. ARKit draws the iconic multi-colored LiDAR triangles on the GPU with no CPU `MeshResource` rebuilds on `ARMeshAnchor` updates.
+- **X-Ray stays see-through**: scene-understanding `.occlusion` remains off, so BLE / UWB / MAG pins and movement after-images stay visible through walls. Physics, lighting, and collision stay on.
+- **Build 5 after-images kept**: BARO HB still compares live `sceneDepth` against a throttled static-room baseline, with **Re-Lock Baseline** and the honest live `Pa` readout.
+- **Build 6 BLE toggle kept**: the one-tap **BLE: CLEAN** / **BLE: ALL** pill stays on the main HUD and in TOOLS / MODS. Marker meshes and materials are cached so raw BLE spam does not rebuild boxes every HUD tick.
 
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.
