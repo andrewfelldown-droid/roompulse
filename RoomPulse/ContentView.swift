@@ -63,13 +63,8 @@ final class AppModel: ObservableObject {
     @Published var pulseScannerOpen = false
     private var lastLockedRSSI: Float? = nil
     private var lastProximityPingAt: Date = .distantPast
-    private var lastSeenPressureSpike = false
     private var lastSeenMicroPulseCount = 0
     private var lastSeenTriggerEventCount = 0
-    private var lastLidarRange: Float? = nil
-    private var lastSonarRange: Float? = nil
-    private var lastFusionRange: Float? = nil
-    private var motionContacts: [String: MotionRadarContact] = [:]
     private var lastHapticAt = Date.distantPast
     private let triggerHaptic = UIImpactFeedbackGenerator(style: .heavy)
 
@@ -102,6 +97,7 @@ final class AppModel: ObservableObject {
         let s = settings
         if ar.meshVisible != s.lidarMeshEnabled { ar.meshVisible = s.lidarMeshEnabled }
         ar.barometerKeepsMesh = s.barometerEnabled || pulseScannerOpen
+        ar.movementDetectionEnabled = pulseScannerOpen
         if ar.meshViewMode != s.meshView { ar.setMeshViewMode(s.meshView) }
         ar.setMeshOpacity(s.meshOpacity)
         ar.orbTapEnabled = s.orbTapEnabled
@@ -282,6 +278,15 @@ final class AppModel: ObservableObject {
     func setPulseScannerOpen(_ open: Bool) {
         pulseScannerOpen = open
         ar.barometerKeepsMesh = settings.barometerEnabled || open
+        ar.movementDetectionEnabled = open
+        if open {
+            ar.relockMovementBaseline()
+        }
+        objectWillChange.send()
+    }
+
+    func relockMovementBaseline() {
+        ar.relockMovementBaseline()
         objectWillChange.send()
     }
 
@@ -312,7 +317,7 @@ final class AppModel: ObservableObject {
                 lockDevice(tapID)
             }
         }
-        ar.tickBaroAfterImages()
+        ar.tickMovementGhosts()
         let ts = hudTargets()
         targets = ts
         let cam = ar.cameraTransform
@@ -570,22 +575,11 @@ final class AppModel: ObservableObject {
                 ar.dropMagneticMarker(automatic: true)
             }
         }
-        // Gravity / barometer spike pins
-        if env.pressureSpike && !lastSeenPressureSpike {
-            ar.dropGravityMarker(automatic: true)
-            if settings.barometerEnabled {
-                ar.placeBaroAfterImage(cameraTransform: ar.cameraTransform, intensity: 0.85)
-            }
-        }
-        lastSeenPressureSpike = env.pressureSpike
+        // Honest barometer: pressure spikes / micro-pulses stay on the Pa waveform.
+        // Never drop crosshair cyan pins or camera-center after-image spheres.
         if env.microPulseEventCount != lastSeenMicroPulseCount {
             lastSeenMicroPulseCount = env.microPulseEventCount
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            if settings.barometerEnabled {
-                let peak = abs(env.lastPulsePeakPa)
-                let intensity = Float(min(max(peak / 12.0, 0.25), 1))
-                ar.placeBaroAfterImage(cameraTransform: ar.cameraTransform, intensity: intensity)
-            }
         }
         if ble.triggerEventCount != lastSeenTriggerEventCount {
             lastSeenTriggerEventCount = ble.triggerEventCount
@@ -620,104 +614,34 @@ final class AppModel: ObservableObject {
         triggerHaptic.prepare()
     }
 
-    /// Non-BLE movement radar: barometer, LiDAR, sonar, magnetometer, and fused range.
+    /// BARO HB radar: real LiDAR depth-diff movement only. Footer is live barometer Pa.
     private func refreshMotionRadar() {
-        let now = Date()
         let cam = ar.cameraTransform
-        var triggered = false
-
+        var blips: [RadarBlip] = []
+        for contact in ar.liveMovementContacts() {
+            guard contact.distance.isFinite, contact.position.x.isFinite else { continue }
+            let bearing = SensorMath.relativeBearing(to: contact.position, camera: cam)
+            guard bearing.isFinite else { continue }
+            blips.append(RadarBlip(id: contact.id,
+                                   kind: .ble,
+                                   distance: contact.distance,
+                                   bearing: bearing,
+                                   isPhoneDevice: false,
+                                   isLocked: false,
+                                   isTriggered: true,
+                                   triggerLevel: min(max(contact.intensity, 0), 1)))
+        }
+        motionBlips = blips.sorted { $0.distance < $1.distance }
+        let pressurePulse = settings.barometerEnabled && (env.microPulseActive || env.pressureSpike)
+        motionRadarTriggered = pressurePulse || !motionBlips.isEmpty
         if settings.barometerEnabled {
-            let mag = abs(env.microDeltaPa)
-            let pulse = env.microPulseActive || env.pressureSpike
-            if pulse || mag >= env.microSensitivityPa * 0.55 {
-                triggered = triggered || pulse
-                let dist = Float(min(max(1.1 + mag / 8.0, 0.8), 6.0))
-                upsertMotionContact(id: "baro",
-                                    distance: dist,
-                                    bearing: 0.18,
-                                    triggered: pulse,
-                                    level: Float(min(max(mag / 12.0, 0.2), 1)),
-                                    hold: pulse ? 2.2 : 1.1,
-                                    now: now)
-            }
-        }
-
-        if let lidar = ar.centerWallDistance, lidar.isFinite, lidar > 0.15 {
-            var bearing: Float = 0
-            if let world = ar.centerWallWorldPosition {
-                bearing = SensorMath.relativeBearing(to: world, camera: cam)
-            }
-            let jumped = lastLidarRange.map { abs(lidar - $0) > 0.10 } ?? false
-            if jumped { triggered = true }
-            upsertMotionContact(id: "lidar",
-                                distance: lidar,
-                                bearing: bearing.isFinite ? bearing : 0,
-                                triggered: jumped,
-                                level: jumped ? 0.9 : 0.25,
-                                hold: jumped ? 2.0 : 0.45,
-                                now: now)
-            lastLidarRange = lidar
-        }
-
-        if sonarOn, let sonarRange = sonar.estimatedDistanceMeters, sonarRange.isFinite, sonarRange > 0.15 {
-            let jumped = lastSonarRange.map { abs(sonarRange - $0) > 0.16 } ?? false
-            if jumped { triggered = true }
-            upsertMotionContact(id: "sonar",
-                                distance: sonarRange,
-                                bearing: -0.22,
-                                triggered: jumped,
-                                level: jumped ? 0.85 : 0.3,
-                                hold: jumped ? 2.0 : 0.5,
-                                now: now)
-            lastSonarRange = sonarRange
-        }
-
-        if let fused = fusion.fusedRangeMeters, fused.isFinite, fused > 0.15 {
-            let jumped = lastFusionRange.map { abs(fused - $0) > 0.12 } ?? false
-            if jumped || fusion.rangeDiverged { triggered = true }
-            upsertMotionContact(id: "fusion",
-                                distance: fused,
-                                bearing: 0.08,
-                                triggered: jumped || fusion.rangeDiverged,
-                                level: (jumped || fusion.rangeDiverged) ? 0.8 : 0.22,
-                                hold: (jumped || fusion.rangeDiverged) ? 1.8 : 0.4,
-                                now: now)
-            lastFusionRange = fused
-        }
-
-        if env.magnetometerEnabled && env.magneticAnomaly {
-            triggered = true
-            upsertMotionContact(id: "mag",
-                                distance: 2.4,
-                                bearing: -0.55,
-                                triggered: true,
-                                level: Float(min(max(abs(env.magneticDeltaUT) / 40.0, 0.35), 1)),
-                                hold: 1.6,
-                                now: now)
-        }
-
-        motionContacts = motionContacts.filter { now < $0.value.expires }
-        motionBlips = motionContacts.values.map(\.blip).sorted { $0.distance < $1.distance }
-        motionRadarTriggered = triggered || motionBlips.contains(where: { $0.isTriggered })
-        if let nearest = motionBlips.map(\.distance).filter({ $0.isFinite }).min() {
-            motionRadarFooter = String(format: "%.1fm", nearest)
-        } else if settings.barometerEnabled {
             motionRadarFooter = String(format: "%+.1fPa", env.microDeltaPa)
+        } else if let nearest = motionBlips.map(\.distance).filter({ $0.isFinite }).min() {
+            motionRadarFooter = String(format: "%.1fm", nearest)
         } else {
             motionRadarFooter = "--.-m"
         }
     }
-
-    private func upsertMotionContact(id: String, distance: Float, bearing: Float, triggered: Bool, level: Float, hold: TimeInterval, now: Date) {
-        guard distance.isFinite, bearing.isFinite else { return }
-        let blip = RadarBlip(id: id, kind: .ble, distance: distance, bearing: bearing, isPhoneDevice: false, isLocked: false, isTriggered: triggered, triggerLevel: min(max(level, 0), 1))
-        motionContacts[id] = MotionRadarContact(blip: blip, expires: now.addingTimeInterval(hold))
-    }
-}
-
-private struct MotionRadarContact {
-    let blip: RadarBlip
-    let expires: Date
 }
 
 
@@ -749,7 +673,7 @@ struct ContentView: View {
             AimCrosshair(arrowAngle: model.wallArrowAngle, closer: model.wallArrowCloser)
                 .allowsHitTesting(false)
 
-            // Through-wall reticles overlay (drawn above AR so LiDAR occlusion never hides them)
+            // Through-wall reticles overlay (drawn above AR so labels stay readable through walls)
             ForEach(model.reticles) { r in
                 DeviceLabelView(item: r)
                     .position(r.point)
@@ -924,6 +848,8 @@ struct ContentView: View {
                                             triggered: model.motionRadarTriggered,
                                             footerText: model.motionRadarFooter)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                        baroHBPanel
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     HUDTabPill(title: "BARO HB", expanded: baroRadarOpen) {
                         withAnimation(tabSpring) {
@@ -946,6 +872,55 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var baroHBPanel: some View {
+        let pulse = model.env.microPulseActive || model.env.pressureSpike
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("BARO")
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .foregroundColor(pulse ? Color(red: 1.0, green: 0.13, blue: 0.20) : Color(red: 0.35, green: 0.92, blue: 1.0))
+                Text(String(format: "%+.1f Pa", model.env.microDeltaPa))
+                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.white)
+                Spacer(minLength: 4)
+                Text(pulse ? "DRAFT" : "LIVE")
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(pulse ? Color(red: 1.0, green: 0.35, blue: 0.85) : Color(red: 0.35, green: 0.92, blue: 1.0))
+            }
+            BaroMovementMonitorView(samples: model.env.microHistoryPa, pulse: pulse)
+                .frame(width: 150, height: 52)
+            HStack(spacing: 6) {
+                Text(model.ar.movementBaselineLocked ? "BASE LOCK" : "LOCKING")
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                Spacer(minLength: 4)
+                Text("GHOST \(model.ar.movementGhostCount)")
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+            }
+            Button {
+                model.relockMovementBaseline()
+            } label: {
+                Text("Re-Lock Baseline")
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Color(red: 0.35, green: 0.92, blue: 1.0).opacity(0.9))
+                    .foregroundColor(.black)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(8)
+        .frame(width: 166, alignment: .leading)
+        .background(Color.black.opacity(0.48))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke((pulse ? Color(red: 1.0, green: 0.13, blue: 0.20) : Color(red: 0.35, green: 0.92, blue: 1.0)).opacity(0.7), lineWidth: 1.1)
+        )
     }
 
     private var toolsPanel: some View {
@@ -1006,7 +981,7 @@ struct ContentView: View {
                     ToggleChip(title: "Clear (\(model.ar.orbCount + model.ar.markerCount + model.ar.rfCloudCount))", isOn: false) {
                         model.ar.clearOrbs()
                         model.rf.clearClouds()
-                        model.ar.clearBaroAfterImages()
+                        model.ar.clearMovementGhosts()
                         model.rescanBLE()
                     }
                 }
