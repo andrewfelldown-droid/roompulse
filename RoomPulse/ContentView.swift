@@ -156,19 +156,19 @@ final class AppModel: ObservableObject {
     }
 
     func visibleBLEDevices() -> [BLEScannerManager.Device] {
-        let filtered = ble.visibleDevices().filter { device in
+        ble.visibleDevices().filter { device in
             if device.id == lockedDeviceID { return true }
             if ignoredDeviceIDs.contains(device.id) { return false }
-            guard device.smoothedRSSI >= -85 || device.id == lockedDeviceID else { return false }
             return settings.isCategoryVisible(device.category)
         }
         .sorted { $0.smoothedRSSI > $1.smoothedRSSI }
-        var top = Array(filtered.prefix(8))
-        if let lockedDeviceID, !top.contains(where: { $0.id == lockedDeviceID }),
-           let locked = filtered.first(where: { $0.id == lockedDeviceID }) {
-            top.append(locked)
+    }
+
+    func analyzedCategoryCounts() -> [(DeviceCategory, Int)] {
+        let visible = visibleBLEDevices()
+        return DeviceCategory.allCases.map { category in
+            (category, visible.filter { $0.category == category }.count)
         }
-        return top
     }
 
     func isTargetVisible(_ target: SensorTarget) -> Bool {
@@ -276,17 +276,9 @@ final class AppModel: ObservableObject {
                 visibleAR.append(t)
                 continue
             }
-            let strongEnough = (t.rssi ?? -120) >= -85
-            if t.isMapped && strongEnough {
-                visibleAR.append(t)
-            }
-        }
-        if lockedDeviceID == nil {
-            let uwb = visibleAR.filter { $0.isUWB }
-            let bleTop = visibleAR.filter { !$0.isUWB }
-                .sorted { ($0.rssi ?? -120) > ($1.rssi ?? -120) }
-                .prefix(8)
-            visibleAR = uwb + Array(bleTop)
+            // Show every analyzed, non-ignored device. Unmapped phones still get an
+            // estimated brick from peak heading so they are not silently hidden.
+            visibleAR.append(t)
         }
 
         updateLockTrend()
@@ -339,7 +331,7 @@ final class AppModel: ObservableObject {
             let aimed = aimedID == t.id
             let highlighted = aimed || locked
             if t.kind != .uwb {
-                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: locked))
+                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: locked, category: t.category))
             }
             let showsFull = highlighted
             let showsCompact = !showsFull && compactIDs.contains(t.id)
@@ -548,7 +540,7 @@ struct ContentView: View {
 
             // Through-wall reticles overlay (drawn above AR so LiDAR occlusion never hides them)
             ForEach(model.reticles) { r in
-                ReticleView(item: r)
+                DeviceLabelView(item: r)
                     .position(r.point)
                     .allowsHitTesting(false)
             }
@@ -561,6 +553,7 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
+                analyzedSummaryStrip
                 if model.lockedDeviceID != nil {
                     lockedTargetPill
                 }
@@ -922,6 +915,22 @@ struct ContentView: View {
         .overlay(Capsule().stroke(Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.85), lineWidth: 1.2))
     }
 
+    private var analyzedSummaryStrip: some View {
+        let counts = model.analyzedCategoryCounts()
+        return HStack(spacing: 8) {
+            ForEach(counts, id: \.0.id) { category, count in
+                Text("\(category.badge) \(count)")
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .lineLimit(1)
+                    .foregroundColor(category == .phone ? Color(red: 1.0, green: 0.133, blue: 0.20) : .white)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+    }
+
     private var topBar: some View {
         HStack(spacing: 6) {
             hudToggleButton
@@ -1047,15 +1056,9 @@ struct AimCrosshair: View {
 
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(Color.white.opacity(0.85))
-                .frame(width: 18, height: 1.5)
-            Rectangle()
-                .fill(Color.white.opacity(0.85))
-                .frame(width: 1.5, height: 18)
             Circle()
-                .stroke(Color.white.opacity(0.55), lineWidth: 1)
-                .frame(width: 28, height: 28)
+                .fill(Color.white.opacity(0.9))
+                .frame(width: 5, height: 5)
             if let angle = arrowAngle, angle.isFinite {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .black))
@@ -1111,59 +1114,20 @@ struct CategoryFilterBar: View {
     }
 }
 
-/// X-ray through-wall glowing reticle + pulse ring.
-struct ReticleView: View {
+/// Floating label only. Device geometry is the 3D brick in RealityKit.
+struct DeviceLabelView: View {
     let item: ReticleItem
-    @State private var pulse = false
 
     private var color: Color {
         if item.isPhoneDevice || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
         switch item.kind {
         case .uwb: return Color(red: 1.0, green: 0.75, blue: 0.15)
-        case .appleBLE, .ble, .friend: return Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.75)
+        case .appleBLE, .ble, .friend: return Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.85)
         }
     }
 
-    private var phoneBoost: CGFloat { (item.isPhoneDevice || item.kind == .friend) ? 1.28 : 1.0 }
-
     var body: some View {
-        VStack(spacing: 4) {
-            ZStack {
-                if item.isPhoneDevice || item.kind == .friend {
-                    Circle()
-                        .stroke(color.opacity(0.45), lineWidth: 3)
-                        .frame(width: 92, height: 92)
-                        .shadow(color: color.opacity(0.8), radius: 12)
-                }
-                Circle()
-                    .stroke(color.opacity(0.8), lineWidth: 2)
-                    .frame(width: 70 * phoneBoost, height: 70 * phoneBoost)
-                    .scaleEffect(pulse ? 1.25 : 0.7)
-                    .opacity(pulse ? 0.0 : 0.9)
-                Circle()
-                    .stroke(color, lineWidth: 2.5)
-                    .frame(width: 44 * phoneBoost, height: 44 * phoneBoost)
-                    .shadow(color: color, radius: 10)
-                if item.kind == .uwb {
-                    Rectangle()
-                        .stroke(color, lineWidth: 2)
-                        .frame(width: 18, height: 18)
-                        .rotationEffect(.degrees(45))
-                        .shadow(color: color, radius: 8)
-                } else {
-                    Circle()
-                        .fill(color)
-                        .frame(width: 10 * phoneBoost, height: 10 * phoneBoost)
-                        .shadow(color: color, radius: 8)
-                }
-                ForEach(0..<4, id: \.self) { i in
-                    Rectangle()
-                        .fill(color)
-                        .frame(width: 2, height: 10)
-                        .offset(y: -28 * phoneBoost)
-                        .rotationEffect(.degrees(Double(i) * 90))
-                }
-            }
+        Group {
             if item.showsLabel {
                 Text(item.text)
                     .font(.system(size: item.compactLabel ? 9 : 10, weight: .heavy, design: .monospaced))
@@ -1176,11 +1140,6 @@ struct ReticleView: View {
             }
         }
         .opacity(item.behind ? 0.7 : 1)
-        .scaleEffect(item.highlighted ? 1.18 : 1.0)
-        .shadow(color: item.highlighted ? color : .clear, radius: item.highlighted ? 16 : 0)
-        .onAppear {
-            withAnimation(.easeOut(duration: 1.2).repeatForever(autoreverses: false)) { pulse = true }
-        }
     }
 }
 

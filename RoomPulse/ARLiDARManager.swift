@@ -570,10 +570,9 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
             marker.position = item.position
             marker.isEnabled = true
-            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice)
-            let phoneScale: Float = item.isPhoneDevice ? 1.85 : (item.isLocked ? 1.25 : 1.0)
-            let highlightScale: Float = item.highlighted ? 1.18 : 1.0
-            marker.scale = SIMD3<Float>(repeating: phoneScale * highlightScale)
+            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice, category: item.category)
+            let highlightScale: Float = item.highlighted ? 1.12 : 1.0
+            marker.scale = SIMD3<Float>(repeating: highlightScale)
         }
         for (id, marker) in bleMarkers where !seen.contains(id) {
             marker.removeFromParent()
@@ -582,46 +581,46 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func makeBLEMarker() -> ModelEntity {
-        let core = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.04),
-                               materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 1))])
-        core.name = "rp-ble"
-        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.07),
-                               materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 0.28))])
-        halo.name = "rp-ble"
-        let ring = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.11),
-                               materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.13, blue: 0.20, alpha: 0.18))])
-        ring.name = "rp-ble-ring"
-        core.addChild(halo)
-        core.addChild(ring)
-        return core
+        let brick = ModelEntity(mesh: MeshResource.generateBox(size: SIMD3<Float>(0.07, 0.14, 0.012), cornerRadius: 0.006),
+                                materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.13, blue: 0.20, alpha: 1))])
+        brick.name = "rp-ble"
+        let glow = ModelEntity(mesh: MeshResource.generateBox(size: SIMD3<Float>(0.086, 0.156, 0.02), cornerRadius: 0.008),
+                               materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.13, blue: 0.20, alpha: 0.22))])
+        glow.name = "rp-ble-glow"
+        brick.addChild(glow)
+        return brick
     }
 
-    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool, isPhone: Bool) {
+    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool, isPhone: Bool, category: DeviceCategory) {
         let color: UIColor
-        if isPhone || kind == .friend {
+        let size: SIMD3<Float>
+        if isPhone || kind == .friend || category == .phone {
             color = UIColor(red: 1.0, green: 0.133, blue: 0.20, alpha: 1) // #FF2233
+            size = SIMD3<Float>(0.07, 0.14, 0.012)
         } else {
-            switch kind {
-            case .uwb: color = UIColor(red: 1.0, green: 0.75, blue: 0.15, alpha: 1)
-            case .appleBLE, .ble, .friend:
-                color = UIColor(red: 0.25, green: 0.72, blue: 0.68, alpha: highlighted ? 0.85 : 0.55)
+            switch category {
+            case .laptop:
+                color = UIColor(red: 0.35, green: 0.55, blue: 1.0, alpha: 1)
+                size = SIMD3<Float>(0.11, 0.07, 0.012)
+            case .tvAudio:
+                color = UIColor(red: 1.0, green: 0.72, blue: 0.18, alpha: 1)
+                size = SIMD3<Float>(0.12, 0.07, 0.02)
+            case .routerOther, .phone:
+                color = UIColor(red: 0.25, green: 0.72, blue: 0.68, alpha: highlighted ? 0.9 : 0.7)
+                size = SIMD3<Float>(0.06, 0.06, 0.06)
             }
         }
-        let coreAlpha: CGFloat = highlighted ? 1.0 : 0.95
-        marker.model?.materials = [UnlitMaterial(color: color.withAlphaComponent(coreAlpha))]
-        for child in marker.children {
-            guard let entity = child as? ModelEntity else { continue }
-            if entity.name == "rp-ble-ring" {
-                entity.isEnabled = isPhone || kind == .friend
-                let ringAlpha: CGFloat = highlighted ? 0.32 : 0.18
-                var mat = UnlitMaterial(color: color.withAlphaComponent(ringAlpha))
-                mat.blending = .transparent(opacity: .init(floatLiteral: Float(ringAlpha)))
-                entity.model?.materials = [mat]
-            } else {
-                var mat = UnlitMaterial(color: color.withAlphaComponent(highlighted ? 0.55 : 0.28))
-                mat.blending = .transparent(opacity: .init(floatLiteral: highlighted ? 0.55 : 0.28))
-                entity.model?.materials = [mat]
-            }
+        marker.model?.mesh = MeshResource.generateBox(size: size, cornerRadius: 0.005)
+        let coreAlpha: CGFloat = highlighted ? 1.0 : 0.92
+        var core = UnlitMaterial(color: color.withAlphaComponent(coreAlpha))
+        core.blending = .transparent(opacity: .init(floatLiteral: Float(coreAlpha)))
+        marker.model?.materials = [core]
+        if let glow = marker.children.first as? ModelEntity {
+            glow.model?.mesh = MeshResource.generateBox(size: size + SIMD3<Float>(0.016, 0.016, 0.01), cornerRadius: 0.007)
+            let glowAlpha: CGFloat = (isPhone || category == .phone) ? (highlighted ? 0.38 : 0.24) : 0.16
+            var mat = UnlitMaterial(color: color.withAlphaComponent(glowAlpha))
+            mat.blending = .transparent(opacity: .init(floatLiteral: Float(glowAlpha)))
+            glow.model?.materials = [mat]
         }
     }
 
@@ -652,6 +651,7 @@ struct BLEMarkerSnapshot {
     let highlighted: Bool
     let isPhoneDevice: Bool
     var isLocked: Bool = false
+    var category: DeviceCategory = .routerOther
 }
 
 enum PinKind {
