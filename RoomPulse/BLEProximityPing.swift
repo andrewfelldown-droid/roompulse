@@ -23,8 +23,14 @@ final class BLEProximityPingSound {
         }
     }
 
+    func stop() {
+        player.stop()
+        if engine.isRunning { engine.pause() }
+    }
+
     /// Plays a short tick whose pitch rises with proximity (0 = far, 1 = close) and aim lock.
     func ping(proximity: Float, aimed: Bool) {
+        guard !AppAudio.muted else { return }
         setup()
         guard ready else { return }
         if !engine.isRunning { try? engine.start(); player.play() }

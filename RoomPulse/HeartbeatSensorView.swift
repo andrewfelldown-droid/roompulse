@@ -34,7 +34,13 @@ final class HeartbeatSound {
         }
     }
 
+    func stop() {
+        player.stop()
+        if engine.isRunning { engine.pause() }
+    }
+
     func ping() {
+        guard !AppAudio.muted else { return }
         setup()
         guard ready, let buffer = buffer else { return }
         if !engine.isRunning { try? engine.start(); player.play() }
@@ -141,7 +147,7 @@ struct HeartbeatSensorView: View {
                 hit = true
             }
         }
-        if hit && soundEnabled && now.timeIntervalSince(lastPing) > 0.15 {
+        if hit && soundEnabled && !AppAudio.muted && now.timeIntervalSince(lastPing) > 0.15 {
             lastPing = now
             HeartbeatSound.shared.ping()
         }
@@ -231,7 +237,7 @@ struct HeartbeatSensorView: View {
                 dia.closeSubpath()
                 ctx.fill(dia, with: .color(color))
             case .appleBLE, .ble:
-                let hot = b.isPhoneDevice || b.isLocked
+                let hot = b.isPhoneDevice
                 let s: CGFloat = hot ? (expanded ? 8 : 6) : (expanded ? 5 : 3.5)
                 let color: Color = hot ? Color(red: 1.0, green: 0.133, blue: 0.20) : Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.7)
                 let haloR = s * (2 + CGFloat(pulse))
