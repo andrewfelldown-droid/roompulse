@@ -60,7 +60,7 @@ final class ModMenuSettings: ObservableObject {
     @Published var bleFilterMode: Int = D.bleFilterMode { didSet { saveInt(bleFilterMode, "bleFilterMode") } }
 
     var meshView: MeshViewMode {
-        get { MeshViewMode(rawValue: meshViewMode) ?? .wireframe }
+        get { MeshViewMode.fromPersisted(meshViewMode) }
         set { meshViewMode = newValue.rawValue }
     }
 
@@ -112,7 +112,7 @@ final class ModMenuSettings: ObservableObject {
 
     private func load() {
         lidarMeshEnabled = loadBool("lidarMeshEnabled", D.lidarMeshEnabled)
-        meshViewMode = min(max(loadInt("meshViewMode", D.meshViewMode), 0), 3)
+        meshViewMode = MeshViewMode.fromPersisted(loadInt("meshViewMode", D.meshViewMode)).rawValue
         meshOpacity = clampF(loadFloat("meshOpacity", D.meshOpacity), 0.08, 1.0)
         orbLaunchSpeed = clampF(loadFloat("orbLaunchSpeed", D.orbLaunchSpeed), 2.0, 16.0)
         orbRestitution = clampF(loadFloat("orbRestitution", D.orbRestitution), 0.1, 1.0)

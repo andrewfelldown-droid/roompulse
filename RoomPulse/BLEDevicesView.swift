@@ -5,6 +5,7 @@ struct BLEDevicesView: View {
     let nameFor: (BLEScannerManager.Device) -> String
     let lockedID: String?
     let onSelect: (BLEScannerManager.Device) -> Void
+    let onUnlock: () -> Void
     let onClose: () -> Void
 
     private let cyan = Color(red: 0.2, green: 1.0, blue: 0.9)
@@ -25,7 +26,7 @@ struct BLEDevicesView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(nameFor(device))
                                         .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                        .foregroundColor(.white)
+                                        .foregroundColor(device.isPhoneDevice ? Color(red: 1.0, green: 0.133, blue: 0.20) : .white)
                                         .lineLimit(1)
                                     Text(subtitle(for: device))
                                         .font(.system(size: 11, design: .monospaced))
@@ -53,6 +54,11 @@ struct BLEDevicesView: View {
             .navigationTitle("BLE Devices")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if lockedID != nil {
+                        Button("Unlock", action: onUnlock)
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Done", action: onClose)
                 }

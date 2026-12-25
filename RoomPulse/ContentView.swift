@@ -45,7 +45,13 @@ final class AppModel: ObservableObject {
     @Published var blips: [RadarBlip] = []
     @Published var targets: [SensorTarget] = []
     @Published var lockedTargetID: String? = nil
+    @Published var lockedDeviceID: UUID? = nil
     @Published var lockedWalkHint: String? = nil
+    @Published var pingSoundEnabled: Bool = false
+    @Published var lockTrendCloser: Bool? = nil
+    private var lastLockedRSSI: Float? = nil
+    private var lastProximityPingAt: Date = .distantPast
+    private var lastSeenPressureSpike = false
 
     private var started = false
 
@@ -140,6 +146,33 @@ final class AppModel: ObservableObject {
     /// Called by the HUD refresh timer (~15 Hz) to recompute projected reticles and radar blips.
     func lockTarget(_ id: String?) {
         lockedTargetID = id
+        if let id, id.hasPrefix("ble-"), let uuid = UUID(uuidString: String(id.dropFirst(4))) {
+            lockedDeviceID = uuid
+        } else if id == nil {
+            lockedDeviceID = nil
+        }
+        lastLockedRSSI = nil
+        lockTrendCloser = nil
+    }
+
+    func lockDevice(_ id: UUID?) {
+        lockedDeviceID = id
+        lockedTargetID = id.map { "ble-" + $0.uuidString }
+        lastLockedRSSI = nil
+        lockTrendCloser = nil
+    }
+
+    func toggleDeviceLock(_ id: UUID) {
+        if lockedDeviceID == id {
+            lockDevice(nil)
+        } else {
+            lockDevice(id)
+        }
+    }
+
+    func togglePingSound() {
+        pingSoundEnabled.toggle()
+        if !pingSoundEnabled { lastProximityPingAt = .distantPast }
     }
 
     func refreshOverlays() {
@@ -162,23 +195,32 @@ final class AppModel: ObservableObject {
         let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
         lockedWalkHint = nil
 
+        if let lockedDeviceID, !ble.devices.contains(where: { $0.id == lockedDeviceID }) {
+            lockDevice(nil)
+        }
+
         var visibleAR: [SensorTarget] = []
         for t in ts {
+            if let lockedDeviceID {
+                if t.id == "ble-" + lockedDeviceID.uuidString {
+                    if !t.isMapped {
+                        lockedWalkHint = String(format: "Walk 4–6 ft to triangulate %@ · %.1fm", t.label, t.distance)
+                    }
+                    visibleAR.append(t)
+                }
+                continue
+            }
             if t.isUWB {
                 visibleAR.append(t)
                 continue
             }
-            let locked = lockedTargetID == t.id
-            if locked && !t.isMapped {
-                lockedWalkHint = String(format: "Walk 4–6 ft to triangulate %@ · %.1fm", t.label, t.distance)
-            }
             let strongEnough = (t.rssi ?? -120) >= -90
             if t.isMapped && strongEnough {
                 visibleAR.append(t)
-            } else if locked && t.isMapped {
-                visibleAR.append(t)
             }
         }
+
+        updateLockTrend()
 
         var aimedID: String? = nil
         var aimedScore = Double.greatestFiniteMagnitude
@@ -248,7 +290,49 @@ final class AppModel: ObservableObject {
         ar.syncBLEMarkers(bleOn ? bleMarkers : [])
         reticles = newReticles
         blips = newBlips
+        tickProximityPing(aimedID: aimedID)
         handleRound2Events()
+    }
+
+    private func updateLockTrend() {
+        guard let lockedDeviceID,
+              let device = ble.devices.first(where: { $0.id == lockedDeviceID }) else {
+            lockTrendCloser = nil
+            lastLockedRSSI = nil
+            return
+        }
+        let rssi = device.smoothedRSSI
+        guard rssi.isFinite else { return }
+        if let prev = lastLockedRSSI, prev.isFinite {
+            let delta = rssi - prev
+            if delta > 0.7 {
+                lockTrendCloser = true
+            } else if delta < -0.7 {
+                lockTrendCloser = false
+            }
+        }
+        lastLockedRSSI = rssi
+    }
+
+    private func tickProximityPing(aimedID: String?) {
+        guard pingSoundEnabled, bleOn else { return }
+        let target: SensorTarget?
+        if let lockedDeviceID {
+            target = targets.first(where: { $0.id == "ble-" + lockedDeviceID.uuidString })
+        } else if let phone = targets.filter({ $0.isPhoneDevice && !$0.isUWB }).max(by: { ($0.rssi ?? -120) < ($1.rssi ?? -120) }) {
+            target = phone
+        } else {
+            target = targets.filter({ !$0.isUWB }).max(by: { ($0.rssi ?? -120) < ($1.rssi ?? -120) })
+        }
+        guard let target, let rssi = target.rssi, rssi.isFinite else { return }
+        let clamped = min(max(rssi, -85), -45)
+        let proximity = (clamped - (-85)) / 40
+        let interval = TimeInterval(1.2 - proximity * (1.2 - 0.16))
+        guard interval.isFinite, interval > 0.05 else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastProximityPingAt) >= interval else { return }
+        lastProximityPingAt = now
+        BLEProximityPingSound.shared.ping(proximity: proximity, aimed: aimedID == target.id)
     }
 
     private static func deoverlapLabels(_ items: [ReticleItem]) -> [ReticleItem] {
@@ -304,6 +388,11 @@ final class AppModel: ObservableObject {
                 ar.dropMagneticMarker(automatic: true)
             }
         }
+        // Gravity / barometer spike pins
+        if env.pressureSpike && !lastSeenPressureSpike {
+            ar.dropGravityMarker(automatic: true)
+        }
+        lastSeenPressureSpike = env.pressureSpike
         // Round 3: RF heatmap intensity + distance-gated cloud placement.
         rf.updateIntensity(devices: bleOn ? ble.devices : [], scanning: bleOn && ble.enabled)
         rf.tick(cameraTransform: ar.cameraTransform, trackingNormal: ar.trackingText == "Tracking")
@@ -365,6 +454,9 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
+                if model.lockedDeviceID != nil {
+                    lockedTargetPill
+                }
                 if let hint = model.lockedWalkHint {
                     Text(hint)
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -424,9 +516,9 @@ struct ContentView: View {
                 nameFor: { model.ble.displayName(for: $0) },
                 lockedID: model.lockedTargetID,
                 onSelect: { device in
-                    model.lockTarget("ble-" + device.id.uuidString)
-                    showDevices = false
+                    model.toggleDeviceLock(device.id)
                 },
+                onUnlock: { model.lockDevice(nil) },
                 onClose: { showDevices = false }
             )
         }
@@ -517,6 +609,19 @@ struct ContentView: View {
                     ToggleChip(title: "PIN MAG (\(model.ar.markerCount))", isOn: false) {
                         model.ar.dropMagneticMarker(automatic: false)
                     }
+                    ToggleChip(title: "PIN G (\(model.ar.gMarkerCount))", isOn: false) {
+                        model.ar.dropGravityMarker(automatic: false)
+                    }
+                    ToggleChip(title: "Undo Pin", isOn: false) {
+                        guard model.ar.pinCount > 0 else { return }
+                        _ = model.ar.undoLastPin()
+                        model.objectWillChange.send()
+                    }
+                    ToggleChip(title: "Clear Pins", isOn: false) {
+                        guard model.ar.pinCount > 0 else { return }
+                        model.ar.clearMarkers()
+                        model.objectWillChange.send()
+                    }
                     ToggleChip(title: "Clear (\(model.ar.orbCount + model.ar.markerCount + model.ar.rfCloudCount))", isOn: false) {
                         model.ar.clearOrbs()
                         model.rf.clearClouds()
@@ -537,7 +642,9 @@ struct ContentView: View {
         } label: {
             Text(hudVisible ? "HIDE HUD" : "SHOW HUD")
                 .font(.system(size: 11, weight: .black, design: .monospaced))
-                .padding(.horizontal, 10)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial)
                 .foregroundColor(.white)
@@ -553,7 +660,9 @@ struct ContentView: View {
         } label: {
             Text("DEVICES \(model.ble.visibleDevices().count)")
                 .font(.system(size: 11, weight: .black, design: .monospaced))
-                .padding(.horizontal, 10)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 7)
                 .background(Color(red: 0.2, green: 1.0, blue: 0.9).opacity(0.9))
                 .foregroundColor(.black)
@@ -573,10 +682,10 @@ struct ContentView: View {
                 Image(systemName: "slider.horizontal.3")
                 Text("MODS")
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.7)
             }
             .font(.system(size: 12, weight: .black, design: .monospaced))
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 8)
             .padding(.vertical, 8)
             .background(Color(red: 1.0, green: 0.55, blue: 0.1))
             .foregroundColor(.black)
@@ -592,7 +701,9 @@ struct ContentView: View {
         } label: {
             Text(model.settings.meshView.chipTitle)
                 .font(.system(size: 11, weight: .black, design: .monospaced))
-                .padding(.horizontal, 10)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 8)
                 .background(.ultraThinMaterial)
                 .foregroundColor(.white)
@@ -602,18 +713,89 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
+    private var pingSoundButton: some View {
+        Button {
+            model.togglePingSound()
+        } label: {
+            Image(systemName: model.pingSoundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+                .font(.system(size: 12, weight: .black))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+                .background(model.pingSoundEnabled ? Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.9) : Color.white.opacity(0.12))
+                .foregroundColor(model.pingSoundEnabled ? .white : .white.opacity(0.85))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.3), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.pingSoundEnabled ? "Mute proximity ping" : "Enable proximity ping")
+    }
+
+    private var lockedTargetPill: some View {
+        let device = model.lockedDeviceID.flatMap { id in model.ble.devices.first(where: { $0.id == id }) }
+        let name = device.map { model.ble.displayName(for: $0) } ?? "TARGET"
+        let rssi = device?.smoothedRSSI ?? -120
+        let dist = device.map { BLEScannerManager.estimateDistance(rssi: $0.smoothedRSSI, txPower: $0.txPower, exponent: Float(model.settings.blePathLossExponent)) } ?? 0
+        let heat = CGFloat(min(max((rssi + 90) / 50, 0), 1))
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(String(format: "LOCKED: %@ · %.0f dBm · %.1fm", name, rssi, dist))
+                        .font(.system(size: 11, weight: .black, design: .monospaced))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    if let closer = model.lockTrendCloser {
+                        Text(closer ? "▲ Closer" : "▼ Farther")
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .foregroundColor(closer ? Color(red: 1.0, green: 0.35, blue: 0.25) : Color(red: 0.45, green: 0.75, blue: 1.0))
+                            .lineLimit(1)
+                    }
+                }
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.15)).frame(height: 7)
+                    Capsule()
+                        .fill(LinearGradient(colors: [Color.blue, Color.yellow, Color(red: 1.0, green: 0.13, blue: 0.20)],
+                                             startPoint: .leading, endPoint: .trailing))
+                        .frame(width: max(8, 168 * heat), height: 7)
+                }
+                .frame(width: 168, height: 7)
+            }
+            Button {
+                model.lockDevice(nil)
+            } label: {
+                Text("Unlock")
+                    .font(.system(size: 11, weight: .black, design: .monospaced))
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.16))
+                    .foregroundColor(.white)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .clipShape(Capsule())
+        .overlay(Capsule().stroke(Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.85), lineWidth: 1.2))
+    }
+
     private var topBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             hudToggleButton
             Text("ROOMPULSE")
                 .font(.system(size: 13, weight: .black, design: .monospaced))
                 .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
-            Spacer(minLength: 4)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            Spacer(minLength: 2)
             viewModeButton
             devicesButton
+            pingSoundButton
             modsButton
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .padding(.vertical, 6)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -740,24 +922,32 @@ struct ReticleView: View {
     @State private var pulse = false
 
     private var color: Color {
-        if item.isPhoneDevice || item.kind == .friend { return Color.red }
+        if item.isPhoneDevice || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
         switch item.kind {
         case .uwb: return Color(red: 1.0, green: 0.75, blue: 0.15)
         case .appleBLE, .ble, .friend: return Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.75)
         }
     }
 
+    private var phoneBoost: CGFloat { (item.isPhoneDevice || item.kind == .friend) ? 1.28 : 1.0 }
+
     var body: some View {
         VStack(spacing: 4) {
             ZStack {
+                if item.isPhoneDevice || item.kind == .friend {
+                    Circle()
+                        .stroke(color.opacity(0.45), lineWidth: 3)
+                        .frame(width: 92, height: 92)
+                        .shadow(color: color.opacity(0.8), radius: 12)
+                }
                 Circle()
                     .stroke(color.opacity(0.8), lineWidth: 2)
-                    .frame(width: 70, height: 70)
+                    .frame(width: 70 * phoneBoost, height: 70 * phoneBoost)
                     .scaleEffect(pulse ? 1.25 : 0.7)
                     .opacity(pulse ? 0.0 : 0.9)
                 Circle()
                     .stroke(color, lineWidth: 2.5)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 44 * phoneBoost, height: 44 * phoneBoost)
                     .shadow(color: color, radius: 10)
                 if item.kind == .uwb {
                     Rectangle()
@@ -768,14 +958,14 @@ struct ReticleView: View {
                 } else {
                     Circle()
                         .fill(color)
-                        .frame(width: 10, height: 10)
+                        .frame(width: 10 * phoneBoost, height: 10 * phoneBoost)
                         .shadow(color: color, radius: 8)
                 }
                 ForEach(0..<4, id: \.self) { i in
                     Rectangle()
                         .fill(color)
                         .frame(width: 2, height: 10)
-                        .offset(y: -28)
+                        .offset(y: -28 * phoneBoost)
                         .rotationEffect(.degrees(Double(i) * 90))
                 }
             }

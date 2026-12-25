@@ -15,11 +15,17 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published private(set) var centerWallDistance: Float? = nil
     @Published private(set) var centerWallWorldPosition: SIMD3<Float>? = nil
     @Published private(set) var markerCount: Int = 0
+    @Published private(set) var gMarkerCount: Int = 0
+    @Published private(set) var pinCount: Int = 0
     private var lastCenterRayTime: TimeInterval = 0
-    private var markers: [ModelEntity] = []
+    private var markers: [PlacedPinRecord] = []
+    private var gMarkers: [PlacedPinRecord] = []
+    private var pinOrder: [PlacedPin] = []
     private let maxMarkers = 30
     private var lastAutoMarkerTime = Date.distantPast
     private var lastAutoMarkerPosition: SIMD3<Float>? = nil
+    private var lastAutoGMarkerTime = Date.distantPast
+    private var lastAutoGMarkerPosition: SIMD3<Float>? = nil
 
     // Round 3: 3D RF heatmap clouds.
     @Published private(set) var rfCloudCount: Int = 0
@@ -197,7 +203,10 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     func launchOrb() {
         let cam = cameraTransform
         let origin = SensorMath.cameraPosition(cam)
-        let forward = simd_normalize(SIMD3<Float>(-cam.columns.2.x, -cam.columns.2.y, -cam.columns.2.z))
+        let forwardRaw = SIMD3<Float>(-cam.columns.2.x, -cam.columns.2.y, -cam.columns.2.z)
+        let forwardLen = simd_length(forwardRaw)
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite, forwardLen > 1e-4 else { return }
+        let forward = forwardRaw / forwardLen
 
         let radius: Float = 0.05
         let mesh = MeshResource.generateSphere(radius: radius)
@@ -316,7 +325,10 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     func centerRayHit() -> (position: SIMD3<Float>, distance: Float)? {
         let cam = cameraTransform
         let origin = SensorMath.cameraPosition(cam)
-        let forward = simd_normalize(SIMD3<Float>(-cam.columns.2.x, -cam.columns.2.y, -cam.columns.2.z))
+        let forwardRaw = SIMD3<Float>(-cam.columns.2.x, -cam.columns.2.y, -cam.columns.2.z)
+        let forwardLen = simd_length(forwardRaw)
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite, forwardLen > 1e-4 else { return nil }
+        let forward = forwardRaw / forwardLen
 
         let hits = arView.scene.raycast(origin: origin + forward * 0.05,
                                         direction: forward,
@@ -362,41 +374,123 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     /// Throttled (min 1.5 s and 0.4 m between auto markers) and capped at 30.
     @discardableResult
     func dropMagneticMarker(automatic: Bool) -> Bool {
+        dropPin(kind: .mag, automatic: automatic)
+    }
+
+    /// Drops a gravity / barometer pin at the center-ray hit point.
+    @discardableResult
+    func dropGravityMarker(automatic: Bool) -> Bool {
+        dropPin(kind: .g, automatic: automatic)
+    }
+
+    @discardableResult
+    private func dropPin(kind: PinKind, automatic: Bool) -> Bool {
         guard let hit = centerRayHit() else { return false }
+        guard hit.position.x.isFinite, hit.position.y.isFinite, hit.position.z.isFinite else { return false }
         if automatic {
-            if Date().timeIntervalSince(lastAutoMarkerTime) < 1.5 { return false }
-            if let last = lastAutoMarkerPosition, simd_distance(last, hit.position) < 0.4 { return false }
+            switch kind {
+            case .mag:
+                if Date().timeIntervalSince(lastAutoMarkerTime) < 1.5 { return false }
+                if let last = lastAutoMarkerPosition, simd_distance(last, hit.position) < 0.4 { return false }
+            case .g:
+                if Date().timeIntervalSince(lastAutoGMarkerTime) < 1.5 { return false }
+                if let last = lastAutoGMarkerPosition, simd_distance(last, hit.position) < 0.4 { return false }
+            }
         }
         let cam = cameraTransform
         let origin = SensorMath.cameraPosition(cam)
-        let toCam = simd_normalize(origin - hit.position)
+        let delta = origin - hit.position
+        let len = simd_length(delta)
+        let toCam = len > 1e-4 ? delta / len : SIMD3<Float>(0, 0, 1)
+
+        let coreColor: UIColor
+        let ringColor: UIColor
+        switch kind {
+        case .mag:
+            coreColor = UIColor(red: 1.0, green: 0.5, blue: 0.05, alpha: 1)
+            ringColor = UIColor(red: 1.0, green: 0.65, blue: 0.1, alpha: 0.35)
+        case .g:
+            coreColor = UIColor(red: 0.35, green: 0.85, blue: 1.0, alpha: 1)
+            ringColor = UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: 0.35)
+        }
 
         let marker = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.06),
-                                 materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.5, blue: 0.05, alpha: 1))])
+                                 materials: [UnlitMaterial(color: coreColor)])
         marker.name = "rp-marker"
         marker.position = hit.position + toCam * 0.03
         let ring = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.1),
-                               materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.65, blue: 0.1, alpha: 0.35))])
+                               materials: [UnlitMaterial(color: ringColor)])
         ring.name = "rp-marker"
         marker.addChild(ring)
         orbAnchor.addChild(marker)
-        markers.append(marker)
-        if markers.count > maxMarkers {
-            markers.removeFirst().removeFromParent()
+
+        let id = UUID()
+        let record = PlacedPinRecord(id: id, entity: marker)
+        switch kind {
+        case .mag:
+            markers.append(record)
+            pinOrder.append(.mag(id))
+            if markers.count > maxMarkers {
+                let old = markers.removeFirst()
+                old.entity.removeFromParent()
+                pinOrder.removeAll { $0 == .mag(old.id) }
+            }
+            markerCount = markers.count
+            if automatic {
+                lastAutoMarkerTime = Date()
+                lastAutoMarkerPosition = hit.position
+            }
+        case .g:
+            gMarkers.append(record)
+            pinOrder.append(.g(id))
+            if gMarkers.count > maxMarkers {
+                let old = gMarkers.removeFirst()
+                old.entity.removeFromParent()
+                pinOrder.removeAll { $0 == .g(old.id) }
+            }
+            gMarkerCount = gMarkers.count
+            if automatic {
+                lastAutoGMarkerTime = Date()
+                lastAutoGMarkerPosition = hit.position
+            }
         }
-        markerCount = markers.count
-        if automatic {
-            lastAutoMarkerTime = Date()
-            lastAutoMarkerPosition = hit.position
+        pinCount = pinOrder.count
+        return true
+    }
+
+    /// Removes the most recently placed MAG or G pin.
+    @discardableResult
+    func undoLastPin() -> Bool {
+        guard let last = pinOrder.popLast() else { return false }
+        switch last {
+        case .mag(let id):
+            if let idx = markers.firstIndex(where: { $0.id == id }) {
+                markers[idx].entity.removeFromParent()
+                markers.remove(at: idx)
+            }
+            markerCount = markers.count
+        case .g(let id):
+            if let idx = gMarkers.firstIndex(where: { $0.id == id }) {
+                gMarkers[idx].entity.removeFromParent()
+                gMarkers.remove(at: idx)
+            }
+            gMarkerCount = gMarkers.count
         }
+        pinCount = pinOrder.count
         return true
     }
 
     func clearMarkers() {
-        for m in markers { m.removeFromParent() }
+        for m in markers { m.entity.removeFromParent() }
+        for m in gMarkers { m.entity.removeFromParent() }
         markers.removeAll()
+        gMarkers.removeAll()
+        pinOrder.removeAll()
         markerCount = 0
+        gMarkerCount = 0
+        pinCount = 0
         lastAutoMarkerPosition = nil
+        lastAutoGMarkerPosition = nil
     }
 
     // MARK: - Projection helpers
@@ -476,9 +570,10 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
             marker.position = item.position
             marker.isEnabled = true
-            let scale: Float = item.highlighted ? 1.15 : 1.0
-            marker.scale = SIMD3<Float>(repeating: scale)
             applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice)
+            let phoneScale: Float = item.isPhoneDevice ? 1.85 : 1.0
+            let highlightScale: Float = item.highlighted ? 1.18 : 1.0
+            marker.scale = SIMD3<Float>(repeating: phoneScale * highlightScale)
         }
         for (id, marker) in bleMarkers where !seen.contains(id) {
             marker.removeFromParent()
@@ -493,14 +588,18 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.07),
                                materials: [UnlitMaterial(color: UIColor(red: 0.2, green: 1.0, blue: 0.9, alpha: 0.28))])
         halo.name = "rp-ble"
+        let ring = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.11),
+                               materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.13, blue: 0.20, alpha: 0.18))])
+        ring.name = "rp-ble-ring"
         core.addChild(halo)
+        core.addChild(ring)
         return core
     }
 
     private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool, isPhone: Bool) {
         let color: UIColor
         if isPhone || kind == .friend {
-            color = .systemRed
+            color = UIColor(red: 1.0, green: 0.133, blue: 0.20, alpha: 1) // #FF2233
         } else {
             switch kind {
             case .uwb: color = UIColor(red: 1.0, green: 0.75, blue: 0.15, alpha: 1)
@@ -508,12 +607,21 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                 color = UIColor(red: 0.25, green: 0.72, blue: 0.68, alpha: highlighted ? 0.85 : 0.55)
             }
         }
-        let coreAlpha: CGFloat = highlighted ? 1.0 : 0.9
+        let coreAlpha: CGFloat = highlighted ? 1.0 : 0.95
         marker.model?.materials = [UnlitMaterial(color: color.withAlphaComponent(coreAlpha))]
-        if let halo = marker.children.first as? ModelEntity {
-            var mat = UnlitMaterial(color: color.withAlphaComponent(highlighted ? 0.55 : 0.25))
-            mat.blending = .transparent(opacity: .init(floatLiteral: highlighted ? 0.55 : 0.25))
-            halo.model?.materials = [mat]
+        for child in marker.children {
+            guard let entity = child as? ModelEntity else { continue }
+            if entity.name == "rp-ble-ring" {
+                entity.isEnabled = isPhone || kind == .friend
+                let ringAlpha: CGFloat = highlighted ? 0.32 : 0.18
+                var mat = UnlitMaterial(color: color.withAlphaComponent(ringAlpha))
+                mat.blending = .transparent(opacity: .init(floatLiteral: Float(ringAlpha)))
+                entity.model?.materials = [mat]
+            } else {
+                var mat = UnlitMaterial(color: color.withAlphaComponent(highlighted ? 0.55 : 0.28))
+                mat.blending = .transparent(opacity: .init(floatLiteral: highlighted ? 0.55 : 0.28))
+                entity.model?.materials = [mat]
+            }
         }
     }
 
@@ -545,6 +653,21 @@ struct BLEMarkerSnapshot {
     let isPhoneDevice: Bool
 }
 
+enum PinKind {
+    case mag
+    case g
+}
+
+enum PlacedPin: Equatable {
+    case mag(UUID)
+    case g(UUID)
+}
+
+private struct PlacedPinRecord {
+    let id: UUID
+    let entity: ModelEntity
+}
+
 private final class PersistentMeshChunk {
     let root = Entity()
     let solid = ModelEntity()
@@ -569,12 +692,6 @@ private final class PersistentMeshChunk {
             var mat = UnlitMaterial(color: UIColor(red: 0.15, green: 1.0, blue: 0.85, alpha: CGFloat(o)))
             mat.blending = .transparent(opacity: .init(floatLiteral: o))
             wire.model?.materials = [mat]
-        case .solidShaded:
-            solid.isEnabled = true
-            wire.isEnabled = false
-            var mat = UnlitMaterial(color: UIColor(red: 0.18, green: 0.55, blue: 0.95, alpha: CGFloat(o * 0.72)))
-            mat.blending = .transparent(opacity: .init(floatLiteral: min(o * 0.72, 1)))
-            solid.model?.materials = [mat]
         case .xrayGlow:
             solid.isEnabled = true
             wire.isEnabled = true

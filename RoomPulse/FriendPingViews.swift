@@ -156,6 +156,7 @@ struct FusionBarView: View {
                 .font(.system(size: 9, design: .monospaced))
                 Spacer()
             }
+            ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ToggleChip(title: model.beacon.broadcasting ? "Beacon TX: ON" : "Beacon TX: OFF", isOn: model.settings.beaconTxEnabled) {
                     model.settings.beaconTxEnabled.toggle()
@@ -187,7 +188,46 @@ struct FusionBarView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                Spacer()
+                Button {
+                    model.ar.dropGravityMarker(automatic: false)
+                } label: {
+                    Text("PIN G (\(model.ar.gMarkerCount))")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(red: 0.35, green: 0.85, blue: 1.0).opacity(0.9))
+                        .foregroundColor(.black)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    _ = model.ar.undoLastPin()
+                    model.objectWillChange.send()
+                } label: {
+                    Text("Undo")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(model.ar.pinCount == 0 ? 0.08 : 0.18))
+                        .foregroundColor(.white.opacity(model.ar.pinCount == 0 ? 0.35 : 1))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.ar.pinCount == 0)
+                Button {
+                    model.ar.clearMarkers()
+                    model.objectWillChange.send()
+                } label: {
+                    Text("Clear")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(model.ar.pinCount == 0 ? 0.08 : 0.18))
+                        .foregroundColor(.white.opacity(model.ar.pinCount == 0 ? 0.35 : 1))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.ar.pinCount == 0)
                 Button {
                     model.sendPing()
                 } label: {
@@ -201,6 +241,7 @@ struct FusionBarView: View {
                         .shadow(color: Color(red: 1.0, green: 0.3, blue: 0.85), radius: 8)
                 }
                 .buttonStyle(.plain)
+            }
             }
             if model.env.magneticAnomaly {
                 Text("⚠ MAGNETIC ANOMALY  Δ" + String(format: "%+.1f µT", model.env.magneticDeltaUT))

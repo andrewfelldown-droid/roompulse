@@ -6,7 +6,6 @@ import simd
 
 enum MeshViewMode: Int, CaseIterable, Identifiable {
     case wireframe = 0
-    case solidShaded = 1
     case xrayGlow = 2
     case minimal = 3
 
@@ -15,7 +14,6 @@ enum MeshViewMode: Int, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .wireframe: return "Wireframe"
-        case .solidShaded: return "Solid Shaded"
         case .xrayGlow: return "X-Ray Glow"
         case .minimal: return "Minimal"
         }
@@ -24,14 +22,21 @@ enum MeshViewMode: Int, CaseIterable, Identifiable {
     var chipTitle: String {
         switch self {
         case .wireframe: return "View: Wire"
-        case .solidShaded: return "View: Solid"
         case .xrayGlow: return "View: X-Ray"
         case .minimal: return "View: Minimal"
         }
     }
 
     func next() -> MeshViewMode {
-        MeshViewMode(rawValue: (rawValue + 1) % MeshViewMode.allCases.count) ?? .wireframe
+        let all = MeshViewMode.allCases
+        guard let idx = all.firstIndex(of: self), !all.isEmpty else { return .wireframe }
+        return all[(idx + 1) % all.count]
+    }
+
+    /// Maps persisted values, including the retired Solid Shaded mode (raw 1).
+    static func fromPersisted(_ raw: Int) -> MeshViewMode {
+        if raw == 1 { return .xrayGlow }
+        return MeshViewMode(rawValue: raw) ?? .wireframe
     }
 }
 
