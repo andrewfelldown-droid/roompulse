@@ -172,7 +172,8 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                         rssi RSSI: NSNumber) {
         let rssi = RSSI.floatValue
         // 127 means RSSI unavailable.
-        guard rssi < 0, rssi >= -85 else { return }
+        // Keep every valid advertisement. 127 means RSSI unavailable.
+        guard rssi < 0, rssi > -110 else { return }
 
         let id = peripheral.identifier
         let now = Date()
@@ -437,8 +438,10 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             let subtype = device.manufacturerBytes[2]
             if subtype == 0x42 || subtype == 0x09 { return true }
         }
-        if device.manufacturerID == 0x004C, device.manufacturerBytes.count >= 3, device.manufacturerBytes[2] == 0x09 {
-            return true
+        if device.manufacturerID == 0x004C, device.manufacturerBytes.count >= 3 {
+            let type = device.manufacturerBytes[2]
+            if type == 0x09 { return true } // AirPlay / Apple TV target
+            if type == 0x07 { return true } // AirPods / Beats proximity pairing
         }
         return false
     }
@@ -448,14 +451,11 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var score = 0
         var triggers: [String] = []
         let lowered = (device.name ?? "").lowercased()
-        let applePhoneTypes: Set<UInt8> = [0x10, 0x0F, 0x05, 0x0C, 0x07, 0x12]
+        let applePhoneTypes: Set<UInt8> = [0x10, 0x0F, 0x05, 0x0C, 0x12, 0x14]
         if device.manufacturerID == 0x004C, device.manufacturerBytes.count >= 3,
            applePhoneTypes.contains(device.manufacturerBytes[2]) {
             score += 2
             triggers.append(String(format: "Apple 0x%02X", device.manufacturerBytes[2]))
-        } else if device.isApple || device.appleContinuityType != nil {
-            score += 2
-            triggers.append("Apple Continuity")
         }
 
         let androidServices = ["FE2C", "FEF3", "FE9F", "FD6F"]
@@ -687,7 +687,6 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         }
         lastPublishAt = Date()
         devices = store.values
-            .filter { $0.smoothedRSSI >= rssiNoiseFloor || $0.isFriend }
             .sorted {
                 if $0.isFriend != $1.isFriend { return $0.isFriend }
                 return $0.smoothedRSSI > $1.smoothedRSSI
