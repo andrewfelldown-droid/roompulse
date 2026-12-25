@@ -9,6 +9,11 @@ struct BLEMapSample {
     var estimatedDistance: Float
 }
 
+struct BLERSSISample {
+    var time: Date
+    var rssi: Float
+}
+
 enum DeviceCategory: String, CaseIterable, Identifiable {
     case phone
     case laptop
@@ -77,6 +82,22 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var isConnectable: Bool = false
         var appearance: UInt16? = nil
         var categoryOverride: DeviceCategory? = nil
+        /// Last valid raw RSSI (never 127 / unavailable).
+        var currentRSSI: Float = 0
+        /// Rolling 2.5 s ambient baseline used for live delta.
+        var baselineRSSI: Float = 0
+        /// currentRSSI - baselineRSSI.
+        var rssiDelta: Float = 0
+        /// Standard deviation of the rolling RSSI window (dBm).
+        var rssiJitter: Float = 0
+        var timedRSSI: [BLERSSISample] = []
+        /// 1 = fully lit red trigger, decays toward 0 after hold.
+        var triggerLevel: Float = 0
+        var triggerHoldUntil: Date = .distantPast
+        var isTriggered: Bool = false
+        var isTripwireAnchor: Bool = false
+        var lastTriggerAt: Date = .distantPast
+        var baselineReady: Bool = false
     }
 
     @Published private(set) var devices: [Device] = []
@@ -92,6 +113,16 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     @Published private(set) var friendPingFlashTrigger: Int = 0
     @Published private(set) var friendCount: Int = 0
 
+    /// Live peak |delta| sparkline (dBm), newest last.
+    @Published private(set) var deltaPulse: [Float] = []
+    @Published private(set) var livePeakDelta: Float = 0
+    @Published private(set) var packetRate: Int = 0
+    @Published private(set) var triggerEventCount: Int = 0
+    @Published private(set) var lastTriggerLabel: String = ""
+    @Published private(set) var lastTriggerDelta: Float = 0
+    @Published private(set) var activeTriggerCount: Int = 0
+    @Published private(set) var tripwireAnchorCount: Int = 0
+
     /// Latest camera yaw supplied by the AR manager (main thread).
     var currentYaw: Float = 0
     /// Latest AR camera transform, used to place and refine BLE world positions.
@@ -100,6 +131,11 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     /// Round 4 mod settings: weight of each new RSSI sample (0.05...0.90) and path-loss exponent (1.6...4.0).
     var smoothingAlpha: Float = 0.25
     var pathLossExponent: Float = 2.4
+    /// Live trigger threshold in dBm (2...10). Default ~4.8 matches a 4.5–5 dBm spike/dip.
+    var triggerThresholdDBm: Float = 4.8
+    var tripwireEnabled: Bool = false
+    /// Optional lock so the pulse line can follow one device.
+    var focusedDeviceID: UUID? = nil
 
     private var central: CBCentralManager?
     private var store: [UUID: Device] = [:]
@@ -109,9 +145,17 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     private let overrideDefaultsKey = "roompulse.bleCategoryOverride"
     private var lastPublishAt = Date.distantPast
     private var publishScheduled = false
-    private let publishInterval: TimeInterval = 0.4
+    private let publishInterval: TimeInterval = 0.12
     var rssiNoiseFloor: Float = -85
     static let roomPulseService = CBUUID(string: "7A4E91B0-4F12-4C8A-9E31-5D82A4F0B1C3")
+    static let baselineWindow: TimeInterval = 2.5
+    static let baselineWarmup: TimeInterval = 1.0
+    static let triggerHold: TimeInterval = 1.15
+    static let triggerDecay: TimeInterval = 0.75
+    private let pulseLimit = 48
+    private var packetsThisSecond = 0
+    private var packetRateWindowStart = Date()
+    private var lastPulseSampleAt = Date.distantPast
 
     override init() {
         super.init()
@@ -171,9 +215,8 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                         advertisementData: [String: Any],
                         rssi RSSI: NSNumber) {
         let rssi = RSSI.floatValue
-        // 127 means RSSI unavailable.
-        // Keep every valid advertisement. 127 means RSSI unavailable.
-        guard rssi < 0, rssi > -110 else { return }
+        // 127 means RSSI unavailable. Drop non-physical readings so the baseline stays honest.
+        guard Self.isValidRSSI(rssi) else { return }
 
         let id = peripheral.identifier
         let now = Date()
@@ -252,6 +295,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             if let fc = friendCallsign, !fc.isEmpty { d.friendCallsign = fc }
             if d.manufacturerFallback == "BLE Device" { d.manufacturerFallback = manufacturerFallback }
             Self.applyCategory(&d)
+            updateLiveSignal(&d, rssi: rssi, now: now)
             if let seq = pingSeq {
                 if let prev = d.pingSequence, seq != prev {
                     fireFriendPing(name: d.friendCallsign ?? "FRIEND")
@@ -286,11 +330,158 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.packetCount = 1
             d.rssiWindow = [rssi]
             d.categoryOverride = categoryOverrides[id]
+            d.currentRSSI = rssi
+            d.baselineRSSI = rssi
             Self.applyCategory(&d)
+            updateLiveSignal(&d, rssi: rssi, now: now)
             recordMappingSample(&d, rssi: rssi)
             store[id] = d
         }
+        notePacket(now: now)
         publishThrottled()
+    }
+
+    static func isValidRSSI(_ rssi: Float) -> Bool {
+        rssi.isFinite && rssi != 127 && rssi < 0 && rssi > -110
+    }
+
+    /// Sensitivity 2 dBm → 2 dBm tripwire dip; 10 dBm → 6 dBm dip.
+    static func tripwireDipThreshold(sensitivity: Float) -> Float {
+        let s = min(max(sensitivity, 2), 10)
+        return 2 + (s - 2) * 0.5
+    }
+
+    private func notePacket(now: Date) {
+        packetsThisSecond += 1
+        if now.timeIntervalSince(packetRateWindowStart) >= 1.0 {
+            packetRate = packetsThisSecond
+            packetsThisSecond = 0
+            packetRateWindowStart = now
+        }
+    }
+
+    /// Rolling 2.5 s baseline, live delta, jitter, spike/dip and tripwire triggers.
+    private func updateLiveSignal(_ device: inout Device, rssi: Float, now: Date) {
+        device.currentRSSI = rssi
+        device.timedRSSI.append(BLERSSISample(time: now, rssi: rssi))
+        let cutoff = now.addingTimeInterval(-Self.baselineWindow)
+        device.timedRSSI.removeAll { $0.time < cutoff }
+        if device.timedRSSI.count > 80 {
+            device.timedRSSI.removeFirst(device.timedRSSI.count - 80)
+        }
+
+        let window = device.timedRSSI.map(\.rssi).filter { Self.isValidRSSI($0) }
+        device.rssiJitter = Self.standardDeviation(window)
+
+        let age = now.timeIntervalSince(device.firstSeen)
+        let holding = now < device.triggerHoldUntil || device.triggerLevel > 0.2
+        if !holding {
+            let baselineCutoff = now.addingTimeInterval(-0.35)
+            let older = device.timedRSSI.filter { $0.time < baselineCutoff }.map(\.rssi).filter { Self.isValidRSSI($0) }
+            if older.count >= 2 {
+                device.baselineRSSI = older.reduce(0, +) / Float(older.count)
+            } else if window.count >= 2 {
+                let head = Array(window.dropLast())
+                device.baselineRSSI = head.reduce(0, +) / Float(max(head.count, 1))
+            } else {
+                device.baselineRSSI = rssi
+            }
+        }
+        device.rssiDelta = rssi - device.baselineRSSI
+        device.baselineReady = age >= Self.baselineWarmup && window.count >= 3
+
+        let stationary = device.rssiJitter < 1.8 && Self.rssiRange(window) < 4.0
+        device.isTripwireAnchor = device.baselineReady
+            && stationary
+            && !device.isPhoneDevice
+            && !device.isFriend
+            && device.category != .phone
+
+        guard device.baselineReady else {
+            decayTrigger(&device, now: now)
+            return
+        }
+
+        let threshold = min(max(triggerThresholdDBm, 2), 10)
+        let spikeOrDip = abs(device.rssiDelta) >= threshold
+        let tripwireDip = tripwireEnabled
+            && device.isTripwireAnchor
+            && device.rssiDelta <= -Self.tripwireDipThreshold(sensitivity: threshold)
+
+        if spikeOrDip || tripwireDip {
+            let rising = !device.isTriggered
+            device.triggerHoldUntil = now.addingTimeInterval(Self.triggerHold)
+            device.triggerLevel = 1
+            device.isTriggered = true
+            device.lastTriggerAt = now
+            if rising {
+                triggerEventCount += 1
+                lastTriggerLabel = displayName(for: device)
+                lastTriggerDelta = device.rssiDelta
+            }
+        } else {
+            decayTrigger(&device, now: now)
+        }
+    }
+
+    private func decayTrigger(_ device: inout Device, now: Date) {
+        if now < device.triggerHoldUntil {
+            device.triggerLevel = 1
+            device.isTriggered = true
+            return
+        }
+        if device.triggerLevel > 0 {
+            let elapsed = now.timeIntervalSince(device.triggerHoldUntil)
+            let remain = 1 - Float(elapsed / Self.triggerDecay)
+            device.triggerLevel = max(0, min(1, remain))
+        }
+        device.isTriggered = device.triggerLevel > 0.12
+        if !device.isTriggered { device.triggerLevel = 0 }
+    }
+
+    /// Called from the HUD tick so holds decay even between advertisements.
+    func tickLiveSignals() {
+        let now = Date()
+        var anchors = 0
+        var active = 0
+        var peak: Float = 0
+        var focusedDelta: Float? = nil
+        for (id, device) in store {
+            var updated = device
+            decayTrigger(&updated, now: now)
+            if updated.isTripwireAnchor { anchors += 1 }
+            if updated.isTriggered { active += 1 }
+            if let focusedDeviceID, id == focusedDeviceID {
+                focusedDelta = updated.rssiDelta
+            }
+            let mag = abs(updated.rssiDelta)
+            if mag > abs(peak) { peak = updated.rssiDelta }
+            store[id] = updated
+        }
+        tripwireAnchorCount = anchors
+        activeTriggerCount = active
+        let sample = focusedDelta ?? peak
+        livePeakDelta = sample
+        if now.timeIntervalSince(lastPulseSampleAt) >= 0.08 {
+            lastPulseSampleAt = now
+            deltaPulse.append(sample)
+            if deltaPulse.count > pulseLimit {
+                deltaPulse.removeFirst(deltaPulse.count - pulseLimit)
+            }
+        }
+        publishThrottled()
+    }
+
+    private static func standardDeviation(_ values: [Float]) -> Float {
+        guard values.count >= 2 else { return 0 }
+        let mean = values.reduce(0, +) / Float(values.count)
+        let varSum = values.reduce(Float(0)) { $0 + ($1 - mean) * ($1 - mean) }
+        return sqrt(varSum / Float(values.count))
+    }
+
+    private static func rssiRange(_ values: [Float]) -> Float {
+        guard let mn = values.min(), let mx = values.max() else { return 0 }
+        return mx - mn
     }
 
     /// Records a walk sample only after the camera has moved far enough, then
@@ -593,7 +784,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             let triggers = d.phoneTriggers.isEmpty ? "-" : d.phoneTriggers.joined(separator: ", ")
             let services = d.serviceUUIDs.isEmpty ? "-" : d.serviceUUIDs.joined(separator: ",")
             let mfg = d.mfgHex.isEmpty ? "-" : d.mfgHex
-            lines.append("\(name) | \(d.category.badge) | score \(d.phoneScore) | \(triggers) | mfg \(mfg) | svc \(services) | \(String(format: "%.0f", d.smoothedRSSI)) dBm | pkts \(d.packetCount)")
+            lines.append("\(name) | \(d.category.badge) | score \(d.phoneScore) | \(triggers) | mfg \(mfg) | svc \(services) | \(String(format: "%.0f", d.smoothedRSSI)) dBm | Δ\(String(format: "%+.1f", d.rssiDelta)) | jit \(String(format: "%.1f", d.rssiJitter)) | pkts \(d.packetCount)\(d.isTriggered ? " | TRIGGER" : "")")
         }
         return lines.joined(separator: "\n")
     }
@@ -661,6 +852,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         let cutoff = Date().addingTimeInterval(-staleAfter)
         let before = store.count
         store = store.filter { $0.value.lastSeen > cutoff }
+        tickLiveSignals()
         if store.count != before { publish(force: true) }
     }
 
@@ -734,7 +926,12 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                                 isPhoneDevice: d.isPhoneDevice,
                                 isMapped: d.isMapped,
                                 category: d.category,
-                                bleID: d.id)
+                                bleID: d.id,
+                                rssiDelta: d.rssiDelta,
+                                rssiJitter: d.rssiJitter,
+                                isTriggered: d.isTriggered,
+                                triggerLevel: d.triggerLevel,
+                                isTripwireAnchor: d.isTripwireAnchor)
         }
     }
 

@@ -570,8 +570,8 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
             marker.position = item.position
             marker.isEnabled = true
-            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice, category: item.category)
-            let highlightScale: Float = item.highlighted ? 1.12 : 1.0
+            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted || item.isTriggered, isPhone: item.isPhoneDevice, category: item.category, triggered: item.isTriggered, triggerLevel: item.triggerLevel)
+            let highlightScale: Float = item.isTriggered ? (1.18 + 0.12 * item.triggerLevel) : (item.highlighted ? 1.12 : 1.0)
             marker.scale = SIMD3<Float>(repeating: highlightScale)
         }
         for (id, marker) in bleMarkers where !seen.contains(id) {
@@ -591,10 +591,13 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         return brick
     }
 
-    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool, isPhone: Bool, category: DeviceCategory) {
+    private func applyBLEMarkerStyle(_ marker: ModelEntity, kind: TargetKind, highlighted: Bool, isPhone: Bool, category: DeviceCategory, triggered: Bool = false, triggerLevel: Float = 0) {
         let color: UIColor
         let size: SIMD3<Float>
-        if isPhone || kind == .friend || category == .phone {
+        if triggered {
+            color = UIColor(red: 1.0, green: 0.133, blue: 0.20, alpha: 1)
+            size = isPhone || kind == .friend || category == .phone ? SIMD3<Float>(0.07, 0.14, 0.012) : SIMD3<Float>(0.08, 0.08, 0.02)
+        } else if isPhone || kind == .friend || category == .phone {
             color = UIColor(red: 1.0, green: 0.133, blue: 0.20, alpha: 1) // #FF2233
             size = SIMD3<Float>(0.07, 0.14, 0.012)
         } else {
@@ -617,7 +620,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         marker.model?.materials = [core]
         if let glow = marker.children.first as? ModelEntity {
             glow.model?.mesh = MeshResource.generateBox(size: size + SIMD3<Float>(0.016, 0.016, 0.01), cornerRadius: 0.007)
-            let glowAlpha: CGFloat = (isPhone || category == .phone) ? (highlighted ? 0.38 : 0.24) : 0.16
+            let glowAlpha: CGFloat = triggered ? CGFloat(0.28 + 0.35 * min(max(triggerLevel, 0), 1)) : ((isPhone || category == .phone) ? (highlighted ? 0.38 : 0.24) : 0.16)
             var mat = UnlitMaterial(color: color.withAlphaComponent(glowAlpha))
             mat.blending = .transparent(opacity: .init(floatLiteral: Float(glowAlpha)))
             glow.model?.materials = [mat]
@@ -652,6 +655,8 @@ struct BLEMarkerSnapshot {
     let isPhoneDevice: Bool
     var isLocked: Bool = false
     var category: DeviceCategory = .routerOther
+    var isTriggered: Bool = false
+    var triggerLevel: Float = 0
 }
 
 enum PinKind {

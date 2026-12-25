@@ -65,4 +65,11 @@ open RoomPulse.xcodeproj
 - Bluetooth distance is a rough estimate from signal strength; walls and bodies weaken signals. Bluetooth direction is estimated from where the signal peaked as you sweep, so sweep slowly around the room.
 - UWB direction needs both phones running RoomPulse and works best with a clear-ish path; expect reduced accuracy through heavy walls.
 - Sonar distance is approximate and works best facing a large flat wall.
+## Live BLE triggers
+
+- The passive scanner keeps `AllowDuplicates` on so CoreBluetooth delivers a live RSSI packet stream, ignores invalid readings such as `127`, and tracks a rolling 2.5 s baseline, delta, and jitter per device.
+- A red trigger fires when a tracked device (or a tripwire anchor) crosses the Sensitivity threshold (2–10 dBm, default 4.8). The HUD holds the red highlight, then decays it as the signal settles, and a haptic thump fires with a short cooldown.
+- Startup stays quiet: packets are scored in the background, the main screen shows a Scanning indicator plus a live dBm delta pulse line, and devices appear on the AR view / radar only when they trigger or when you lock a target. **LOCK TARGET** opens a picker; Unlock returns to smart filtering. **DEVICES** still opens the full lab list.
+- **Tripwire Mode** baselines stationary ambient BLE devices and watches for body-absorption dips (about 2–6 dBm, scaled by Sensitivity), flashing red only when a tripwire trips.
+
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.

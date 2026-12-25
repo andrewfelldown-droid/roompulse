@@ -17,6 +17,8 @@ struct ReticleItem: Identifiable {
     let showsLabel: Bool
     let compactLabel: Bool
     let isLocked: Bool
+    var isTriggered: Bool = false
+    var triggerLevel: Float = 0
 }
 
 final class AppModel: ObservableObject {
@@ -59,6 +61,9 @@ final class AppModel: ObservableObject {
     private var lastProximityPingAt: Date = .distantPast
     private var lastSeenPressureSpike = false
     private var lastSeenMicroPulseCount = 0
+    private var lastSeenTriggerEventCount = 0
+    private var lastHapticAt = Date.distantPast
+    private let triggerHaptic = UIImpactFeedbackGenerator(style: .heavy)
 
     private var started = false
 
@@ -99,6 +104,9 @@ final class AppModel: ObservableObject {
         if ble.filterMode != s.bleFilter { ble.filterMode = s.bleFilter }
         ble.smoothingAlpha = Float(s.bleSmoothing)
         ble.pathLossExponent = Float(s.blePathLossExponent)
+        ble.triggerThresholdDBm = Float(s.bleTriggerThresholdDBm)
+        ble.tripwireEnabled = s.bleTripwireEnabled
+        ble.focusedDeviceID = lockedDeviceID
 
         if beacon.txEnabled != s.beaconTxEnabled { beacon.txEnabled = s.beaconTxEnabled }
         beacon.pingBurstCount = s.pingBurstCount
@@ -138,6 +146,7 @@ final class AppModel: ObservableObject {
         ar.start()
         uwb.attach(arSession: ar.arView.session)
         ble.start()
+        triggerHaptic.prepare()
         if settings.uwbEnabled { uwb.start() }
         if settings.beaconTxEnabled { beacon.start() }
         if settings.sonarEnabled { sonar.start() }
@@ -152,6 +161,25 @@ final class AppModel: ObservableObject {
         var list = uwb.targets()
         if bleOn { list += ble.targets().filter { isTargetVisible($0) } }
         if !uwbOn { list.removeAll { $0.isUWB } }
+        return list
+    }
+
+    /// Main AR / radar surface: UWB locks, the locked BLE device, and devices whose live RSSI just triggered.
+    /// Quiet ambient advertisements stay off the HUD; tripwire flashes still appear even if a category chip is off.
+    func hudTargets() -> [SensorTarget] {
+        var list = uwb.targets()
+        if !uwbOn { list.removeAll { $0.isUWB } }
+        guard bleOn else { return list }
+        for target in ble.targets() {
+            if let id = target.bleID, ignoredDeviceIDs.contains(id), id != lockedDeviceID { continue }
+            if let id = target.bleID, id == lockedDeviceID {
+                list.append(target)
+                continue
+            }
+            if target.isTriggered || target.triggerLevel > 0.12 {
+                list.append(target)
+            }
+        }
         return list
     }
 
@@ -206,6 +234,7 @@ final class AppModel: ObservableObject {
         } else if id == nil {
             lockedDeviceID = nil
         }
+        ble.focusedDeviceID = lockedDeviceID
         lastLockedRSSI = nil
         lockTrendCloser = nil
     }
@@ -213,6 +242,7 @@ final class AppModel: ObservableObject {
     func lockDevice(_ id: UUID?) {
         lockedDeviceID = id
         lockedTargetID = id.map { "ble-" + $0.uuidString }
+        ble.focusedDeviceID = id
         lastLockedRSSI = nil
         lockTrendCloser = nil
     }
@@ -237,8 +267,11 @@ final class AppModel: ObservableObject {
     }
 
     func refreshOverlays() {
-        if bleOn { ble.refineWorldPositions() }
-        let ts = allTargets()
+        if bleOn {
+            ble.refineWorldPositions()
+            ble.tickLiveSignals()
+        }
+        let ts = hudTargets()
         targets = ts
         let cam = ar.cameraTransform
         var newReticles: [ReticleItem] = []
@@ -252,6 +285,7 @@ final class AppModel: ObservableObject {
             blips = []
             ar.syncBLEMarkers([])
             wallArrowAngle = nil
+            handleRound2Events()
             return
         }
         let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
@@ -311,7 +345,7 @@ final class AppModel: ObservableObject {
                 bearing = SensorMath.wrapAngle(yaw - SensorMath.cameraYaw(cam))
             }
             if let b = bearing, b.isFinite {
-                newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: lockedTargetID == t.id))
+                newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: lockedTargetID == t.id, isTriggered: t.isTriggered, triggerLevel: t.triggerLevel))
             }
 
             guard let world = t.worldPosition ?? ar.worldPosition(for: t),
@@ -331,20 +365,21 @@ final class AppModel: ObservableObject {
             let aimed = aimedID == t.id
             let highlighted = aimed || locked
             if t.kind != .uwb {
-                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: locked, category: t.category))
+                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted || t.isTriggered, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: locked, category: t.category, isTriggered: t.isTriggered, triggerLevel: t.triggerLevel))
             }
-            let showsFull = highlighted
+            let showsFull = highlighted || t.isTriggered
             let showsCompact = !showsFull && compactIDs.contains(t.id)
             var text = t.label
             if showsFull {
                 text += " · " + String(format: "%.2fm", t.distance)
                 if let rssi = t.rssi { text += String(format: " · %.0f dBm", rssi) }
                 if locked { text = "LOCK · " + text }
+                if t.isTriggered { text += String(format: " · Δ%+.1f", t.rssiDelta) }
             } else if showsCompact {
                 text += " · " + String(format: "%.1fm", t.distance)
             }
             if proj.behind { text += " ◂ BEHIND" }
-            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, showsLabel: showsFull || showsCompact || t.isUWB, compactLabel: showsCompact, isLocked: locked))
+            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted || t.isTriggered, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, showsLabel: showsFull || showsCompact || t.isUWB || t.isTriggered, compactLabel: showsCompact && !t.isTriggered, isLocked: locked, isTriggered: t.isTriggered, triggerLevel: t.triggerLevel))
         }
 
         newReticles = Self.deoverlapLabels(newReticles)
@@ -414,10 +449,10 @@ final class AppModel: ObservableObject {
         let target: SensorTarget?
         if let lockedDeviceID {
             target = targets.first(where: { $0.id == "ble-" + lockedDeviceID.uuidString })
-        } else if let phone = targets.filter({ $0.isPhoneDevice && !$0.isUWB }).max(by: { ($0.rssi ?? -120) < ($1.rssi ?? -120) }) {
-            target = phone
+        } else if let triggered = targets.filter({ $0.isTriggered && !$0.isUWB }).max(by: { abs($0.rssiDelta) < abs($1.rssiDelta) }) {
+            target = triggered
         } else {
-            target = targets.filter({ !$0.isUWB }).max(by: { ($0.rssi ?? -120) < ($1.rssi ?? -120) })
+            return
         }
         guard let target, let rssi = target.rssi, rssi.isFinite else { return }
         let clamped = min(max(rssi, -85), -45)
@@ -455,7 +490,8 @@ final class AppModel: ObservableObject {
                                       behind: current.behind, distance: current.distance,
                                       highlighted: current.highlighted, rssi: current.rssi,
                                       isPhoneDevice: current.isPhoneDevice, showsLabel: current.showsLabel,
-                                      compactLabel: current.compactLabel, isLocked: current.isLocked)
+                                      compactLabel: current.compactLabel, isLocked: current.isLocked,
+                                      isTriggered: current.isTriggered, triggerLevel: current.triggerLevel)
                 labeled[i] = current
             }
         }
@@ -492,6 +528,10 @@ final class AppModel: ObservableObject {
             lastSeenMicroPulseCount = env.microPulseEventCount
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
+        if ble.triggerEventCount != lastSeenTriggerEventCount {
+            lastSeenTriggerEventCount = ble.triggerEventCount
+            fireTriggerHaptic()
+        }
         // Round 3: RF heatmap intensity + distance-gated cloud placement.
         rf.updateIntensity(devices: bleOn ? ble.devices : [], scanning: bleOn && ble.enabled)
         rf.tick(cameraTransform: ar.cameraTransform, trackingNormal: ar.trackingText == "Tracking")
@@ -499,7 +539,7 @@ final class AppModel: ObservableObject {
         fusion.update(lidarRange: ar.centerWallDistance,
                       sonarRange: sonarOn ? sonar.estimatedDistanceMeters : nil,
                       uwbTargets: uwbOn ? uwb.targets() : [],
-                      bleTargets: bleOn ? ble.targets() : [],
+                      bleTargets: bleOn ? ble.targets().filter { isTargetVisible($0) } : [],
                       bleTransmitting: beacon.broadcasting,
                       magnetometerActive: env.magnetometerAvailable && env.magnetometerEnabled,
                       barometerActive: env.barometerAvailable && env.barometerEnabled,
@@ -512,6 +552,14 @@ final class AppModel: ObservableObject {
         fusionTick += 1
         objectWillChange.send()
     }
+
+    private func fireTriggerHaptic() {
+        let now = Date()
+        guard now.timeIntervalSince(lastHapticAt) >= 0.85 else { return }
+        lastHapticAt = now
+        triggerHaptic.impactOccurred(intensity: 1.0)
+        triggerHaptic.prepare()
+    }
 }
 
 
@@ -523,6 +571,7 @@ struct ContentView: View {
     @State private var showModMenu = false
     @State private var hudVisible = true
     @State private var showDevices = false
+    @State private var showLockPicker = false
     @State private var fusionOpen = false
     @State private var telemetryOpen = false
     @State private var radarOpen = true
@@ -553,7 +602,7 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
-                analyzedSummaryStrip
+                liveBLEStatusStrip
                 if model.lockedDeviceID != nil {
                     lockedTargetPill
                 }
@@ -631,6 +680,24 @@ struct ContentView: View {
                 onResetIgnored: { model.resetIgnoredDevices() },
                 onUnlock: { model.lockDevice(nil) },
                 onClose: { showDevices = false }
+            )
+        }
+        .sheet(isPresented: $showLockPicker) {
+            BLELockTargetView(
+                devices: model.ble.visibleDevices().filter { device in
+                    device.id == model.lockedDeviceID || !model.ignoredDeviceIDs.contains(device.id)
+                },
+                nameFor: { model.ble.displayName(for: $0) },
+                lockedID: model.lockedDeviceID,
+                onLock: { device in
+                    model.lockDevice(device.id)
+                    showLockPicker = false
+                },
+                onUnlock: {
+                    model.lockDevice(nil)
+                    showLockPicker = false
+                },
+                onClose: { showLockPicker = false }
             )
         }
     }
@@ -777,7 +844,7 @@ struct ContentView: View {
         Button {
             showDevices = true
         } label: {
-            Text("DEVICES \(model.visibleBLEDevices().count)")
+            Text("DEVICES")
                 .font(.system(size: 11, weight: .black, design: .monospaced))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -855,12 +922,14 @@ struct ContentView: View {
         let rssi = device?.smoothedRSSI ?? -120
         let dist = device.map { BLEScannerManager.estimateDistance(rssi: $0.smoothedRSSI, txPower: $0.txPower, exponent: Float(model.settings.blePathLossExponent)) } ?? 0
         let heat = CGFloat(min(max((rssi + 90) / 50, 0), 1))
+        let triggered = device?.isTriggered == true
+        let delta = device?.rssiDelta ?? 0
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(String(format: "LOCKED: %@ · %.0f dBm · %.1fm", name, rssi, dist))
+                    Text(String(format: "LOCKED: %@ · %.0f dBm · Δ%+.1f · %.1fm", name, rssi, delta, dist))
                         .font(.system(size: 11, weight: .black, design: .monospaced))
-                        .foregroundColor(.white)
+                        .foregroundColor(triggered ? Color(red: 1.0, green: 0.13, blue: 0.20) : .white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
                     if let closer = model.lockTrendCloser {
@@ -915,20 +984,80 @@ struct ContentView: View {
         .overlay(Capsule().stroke(Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.85), lineWidth: 1.2))
     }
 
-    private var analyzedSummaryStrip: some View {
-        let counts = model.analyzedCategoryCounts()
-        return HStack(spacing: 8) {
-            ForEach(counts, id: \.0.id) { category, count in
-                Text("\(category.badge) \(count)")
+    private var liveBLEStatusStrip: some View {
+        let scanning = model.bleOn && model.ble.bluetoothStateText == "Scanning"
+        let triggered = model.ble.activeTriggerCount > 0
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(triggered ? Color(red: 1.0, green: 0.13, blue: 0.20) : (scanning ? Color(red: 0.2, green: 1.0, blue: 0.9) : Color.white.opacity(0.35)))
+                    .frame(width: 7, height: 7)
+                    .opacity(scanning || triggered ? 1 : 0.55)
+                Text(triggered ? "TRIGGER" : (scanning ? "SCANNING" : model.ble.bluetoothStateText.uppercased()))
                     .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .foregroundColor(triggered ? Color(red: 1.0, green: 0.13, blue: 0.20) : .white)
+                Text("\(model.ble.packetRate) pkt/s")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.7))
+                Text(String(format: "Δ%+.1f", model.ble.livePeakDelta))
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .foregroundColor(triggered ? Color(red: 1.0, green: 0.13, blue: 0.20) : Color(red: 0.2, green: 1.0, blue: 0.9))
+                Spacer(minLength: 4)
+                Button {
+                    showLockPicker = true
+                } label: {
+                    Text(model.lockedDeviceID == nil ? "LOCK TARGET" : "LOCKED")
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(model.lockedDeviceID == nil ? Color.white.opacity(0.14) : Color(red: 0.2, green: 1.0, blue: 0.9).opacity(0.9))
+                        .foregroundColor(model.lockedDeviceID == nil ? .white : .black)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                Button {
+                    model.settings.bleTripwireEnabled.toggle()
+                } label: {
+                    Text(model.settings.bleTripwireEnabled ? "TRIPWIRE ON" : "TRIPWIRE")
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(model.settings.bleTripwireEnabled ? Color(red: 1.0, green: 0.55, blue: 0.1).opacity(0.9) : Color.white.opacity(0.14))
+                        .foregroundColor(model.settings.bleTripwireEnabled ? .black : .white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            BLEDeltaPulseLine(samples: model.ble.deltaPulse,
+                              threshold: Float(model.settings.bleTriggerThresholdDBm),
+                              triggered: triggered)
+                .frame(height: 36)
+            HStack(spacing: 8) {
+                Text("SENS")
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                Slider(value: Binding(
+                    get: { model.settings.bleTriggerThresholdDBm },
+                    set: { model.settings.bleTriggerThresholdDBm = min(max($0, 2.0), 10.0) }
+                ), in: 2.0...10.0)
+                .tint(triggered ? Color(red: 1.0, green: 0.13, blue: 0.20) : Color(red: 0.2, green: 1.0, blue: 0.9))
+                Text(String(format: "%.1f dBm", model.settings.bleTriggerThresholdDBm))
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundColor(Color(red: 1.0, green: 0.8, blue: 0.3))
+                    .frame(width: 58, alignment: .trailing)
+            }
+            if triggered, !model.ble.lastTriggerLabel.isEmpty {
+                Text(String(format: "%@  Δ%+.1f dBm", model.ble.lastTriggerLabel, model.ble.lastTriggerDelta))
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .foregroundColor(Color(red: 1.0, green: 0.13, blue: 0.20))
                     .lineLimit(1)
-                    .foregroundColor(category == .phone ? Color(red: 1.0, green: 0.133, blue: 0.20) : .white)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .background(.ultraThinMaterial)
-        .clipShape(Capsule())
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke((triggered ? Color(red: 1.0, green: 0.13, blue: 0.20) : Color.white).opacity(triggered ? 0.85 : 0.18), lineWidth: triggered ? 1.4 : 1))
     }
 
     private var topBar: some View {
@@ -962,7 +1091,7 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .black, design: .monospaced))
                 .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
             line("MESH", model.ar.meshModeText + " · \(model.ar.persistedMeshCount) chunks")
-            line("BLE", "\(model.ble.bluetoothStateText) · \(model.visibleBLEDevices().count) dev")
+            line("BLE", "\(model.ble.bluetoothStateText) · \(model.ble.packetRate) pkt/s · \(model.targets.count) live")
             line("UWB", model.uwb.statusText)
             line("TARGETS", "\(ts.count)")
             if let n = nearest {
@@ -1119,6 +1248,7 @@ struct DeviceLabelView: View {
     let item: ReticleItem
 
     private var color: Color {
+        if item.isTriggered { return Color(red: 1.0, green: 0.133, blue: 0.20) }
         if item.isPhoneDevice || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
         switch item.kind {
         case .uwb: return Color(red: 1.0, green: 0.75, blue: 0.15)
@@ -1134,8 +1264,8 @@ struct DeviceLabelView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(Color.black.opacity(item.highlighted ? 0.78 : 0.55))
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(color, lineWidth: item.highlighted ? 1.6 : 1))
+                    .background(Color.black.opacity(item.highlighted || item.isTriggered ? 0.82 : 0.55))
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(color, lineWidth: item.isTriggered ? 2.0 : (item.highlighted ? 1.6 : 1)))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
             }
         }

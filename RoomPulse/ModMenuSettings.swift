@@ -42,6 +42,8 @@ final class ModMenuSettings: ObservableObject {
         static let showTVsSpeakers = true
         static let showRoutersOther = true
         static let soundEnabled = false
+        static let bleTriggerThresholdDBm: Double = 4.8
+        static let bleTripwireEnabled = false
     }
 
     private enum K {
@@ -116,6 +118,8 @@ final class ModMenuSettings: ObservableObject {
     @Published var showTVsSpeakers: Bool = D.showTVsSpeakers { didSet { saveBool(showTVsSpeakers, "showTVsSpeakers") } }
     @Published var showRoutersOther: Bool = D.showRoutersOther { didSet { saveBool(showRoutersOther, "showRoutersOther") } }
     @Published var soundEnabled: Bool = D.soundEnabled { didSet { saveBool(soundEnabled, "soundEnabled") } }
+    @Published var bleTriggerThresholdDBm: Double = D.bleTriggerThresholdDBm { didSet { saveDouble(bleTriggerThresholdDBm, "bleTriggerThresholdDBm") } }
+    @Published var bleTripwireEnabled: Bool = D.bleTripwireEnabled { didSet { saveBool(bleTripwireEnabled, "bleTripwireEnabled") } }
 
     func isCategoryVisible(_ category: DeviceCategory) -> Bool {
         switch category {
@@ -180,6 +184,8 @@ final class ModMenuSettings: ObservableObject {
         showRoutersOther = loadBool("showRoutersOther", D.showRoutersOther)
         // Always start muted on launch so BLE/radar audio cannot spam on open.
         soundEnabled = false
+        bleTriggerThresholdDBm = clampD(loadDouble("bleTriggerThresholdDBm", D.bleTriggerThresholdDBm), 2.0, 10.0)
+        bleTripwireEnabled = loadBool("bleTripwireEnabled", D.bleTripwireEnabled)
     }
 
     /// Restore every toggle and slider to its default and persist.
@@ -219,6 +225,8 @@ final class ModMenuSettings: ObservableObject {
         showTVsSpeakers = D.showTVsSpeakers
         showRoutersOther = D.showRoutersOther
         soundEnabled = D.soundEnabled
+        bleTriggerThresholdDBm = D.bleTriggerThresholdDBm
+        bleTripwireEnabled = D.bleTripwireEnabled
     }
 
     private func saveBool(_ v: Bool, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }
