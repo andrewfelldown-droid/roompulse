@@ -1083,6 +1083,47 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         }
     }
 
+    /// Best available world position for a live BLE ping: locked triangulation first,
+    /// then a peak-heading estimate so raw spam mode can draw every device immediately.
+    func estimatedWorldPosition(for device: Device) -> SIMD3<Float>? {
+        if device.positionLocked, let locked = device.lockedWorldPosition, isFinite(locked) {
+            return locked
+        }
+        if let mapped = device.mappedWorldPosition, isFinite(mapped) {
+            return mapped
+        }
+        if let world = device.worldPosition, isFinite(world) {
+            return world
+        }
+        let dist = Self.estimateDistance(rssi: device.smoothedRSSI, txPower: device.txPower, exponent: pathLossExponent)
+        guard dist.isFinite, dist > 0 else { return nil }
+        if let peak = device.peakCameraPosition, isFinite(peak) {
+            var forward = device.peakForward ?? SIMD3<Float>(0, 0, -1)
+            if let yaw = device.peakYaw, yaw.isFinite {
+                forward = SensorMath.direction(forYaw: yaw)
+            }
+            let flen = simd_length(forward)
+            if flen > 1e-4 {
+                let point = peak + (forward / flen) * dist
+                if isFinite(point) { return point }
+            }
+        }
+        if let yaw = device.peakYaw, yaw.isFinite {
+            let origin = SensorMath.cameraPosition(cameraTransform)
+            guard isFinite(origin) else { return nil }
+            let point = origin + SensorMath.direction(forYaw: yaw) * dist
+            if isFinite(point) { return point }
+        }
+        let origin = SensorMath.cameraPosition(cameraTransform)
+        guard isFinite(origin) else { return nil }
+        let point = origin + SensorMath.cameraForward(cameraTransform) * dist
+        return isFinite(point) ? point : nil
+    }
+
+    private func isFinite(_ p: SIMD3<Float>) -> Bool {
+        p.x.isFinite && p.y.isFinite && p.z.isFinite
+    }
+
     func visibleDevices() -> [Device] {
         devices.filter { d in
             switch filterMode {

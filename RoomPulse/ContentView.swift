@@ -171,10 +171,18 @@ final class AppModel: ObservableObject {
 
     /// Phone-finder HUD / radar: UWB locks, the locked device, and the top 1–3 isolated phones.
     /// Stationary gadgets stay muted here and remain available as Tripwire anchors.
+    /// ALL spam mode bypasses that filter and returns every live BLE ping.
     func hudTargets() -> [SensorTarget] {
         var list = uwb.targets()
         if !uwbOn { list.removeAll { $0.isUWB } }
         guard bleOn else { return list }
+        if settings.bleSpamAll {
+            for target in ble.targets() {
+                if let id = target.bleID, ignoredDeviceIDs.contains(id), id != lockedDeviceID { continue }
+                list.append(spamTarget(target))
+            }
+            return list
+        }
         var allowed = Set(ble.phoneFinderDevices(limit: 3).map(\.id))
         if let lockedDeviceID { allowed.insert(lockedDeviceID) }
         for target in ble.targets() {
@@ -184,6 +192,28 @@ final class AppModel: ObservableObject {
             }
         }
         return list
+    }
+
+    /// Attach a live estimated world position so ALL mode can draw every ping immediately.
+    private func spamTarget(_ target: SensorTarget) -> SensorTarget {
+        var updated = target
+        if updated.worldPosition == nil, let id = updated.bleID,
+           let device = ble.devices.first(where: { $0.id == id }),
+           let estimated = ble.estimatedWorldPosition(for: device) {
+            updated.worldPosition = estimated
+        }
+        if updated.worldPosition == nil {
+            updated.worldPosition = ar.worldPosition(for: updated)
+        }
+        if updated.worldPosition != nil {
+            updated.isMapped = true
+        }
+        return updated
+    }
+
+    func toggleBLESpam() {
+        settings.bleSpamAll.toggle()
+        refreshOverlays()
     }
 
     func phoneFinderDevices() -> [BLEScannerManager.Device] {
@@ -356,8 +386,13 @@ final class AppModel: ObservableObject {
             if let lockedDeviceID, t.id == "ble-" + lockedDeviceID.uuidString, !t.isMapped {
                 lockedWalkHint = String(format: "Walk 4–6 ft · high-confidence lock %@ · %.1fm", t.label, t.distance)
             }
-            // 3D boxes spawn only after a static, high-confidence triangulation lock.
-            if t.isMapped, t.worldPosition != nil {
+            if settings.bleSpamAll {
+                // Raw BLE spam: every live ping with a world estimate renders immediately.
+                if t.worldPosition != nil || ar.worldPosition(for: t) != nil {
+                    visibleAR.append(t)
+                }
+            } else if t.isMapped, t.worldPosition != nil {
+                // CLEAN: 3D boxes spawn only after a static, high-confidence triangulation lock.
                 visibleAR.append(t)
             }
         }
@@ -398,7 +433,7 @@ final class AppModel: ObservableObject {
 
         for t in visibleAR {
             let world: SIMD3<Float>?
-            if t.isUWB {
+            if t.isUWB || settings.bleSpamAll {
                 world = t.worldPosition ?? ar.worldPosition(for: t)
             } else {
                 world = t.worldPosition
@@ -423,7 +458,7 @@ final class AppModel: ObservableObject {
                 bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted || t.isTriggered, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: locked, category: t.category, isTriggered: t.isTriggered, triggerLevel: t.triggerLevel))
             }
             let showsFull = highlighted || t.isTriggered
-            let showsCompact = !showsFull && compactIDs.contains(t.id)
+            let showsCompact = !showsFull && (settings.bleSpamAll || compactIDs.contains(t.id))
             var text = t.label
             if showsFull {
                 text += " · " + String(format: "%.2fm", t.distance)
@@ -688,6 +723,7 @@ struct ContentView: View {
 
             VStack(spacing: 8) {
                 topBar
+                bleSpamToggle
                 if model.lockedDeviceID != nil {
                     lockedTargetPill
                 }
@@ -937,6 +973,9 @@ struct ContentView: View {
                     ToggleChip(title: "BLE Scan", isOn: model.settings.bleScanEnabled) {
                         model.settings.bleScanEnabled.toggle()
                     }
+                    ToggleChip(title: model.settings.bleSpamTitle, isOn: model.settings.bleSpamAll) {
+                        model.toggleBLESpam()
+                    }
                     ToggleChip(title: model.soundEnabled ? "Sound ON" : "Sound Muted", isOn: model.soundEnabled) {
                         model.toggleSound()
                     }
@@ -1026,6 +1065,27 @@ struct ContentView: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    private var bleSpamToggle: some View {
+        Button {
+            model.toggleBLESpam()
+        } label: {
+            Text(model.settings.bleSpamTitle)
+                .font(.system(size: 13, weight: .black, design: .monospaced))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .frame(minHeight: 42)
+                .background(model.settings.bleSpamAll ? Color(red: 1.0, green: 0.55, blue: 0.12).opacity(0.95) : Color(red: 0.2, green: 1.0, blue: 0.9).opacity(0.92))
+                .foregroundColor(.black)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1.2))
+                .shadow(color: (model.settings.bleSpamAll ? Color.orange : Color.cyan).opacity(0.55), radius: 8, y: 2)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.settings.bleSpamAll ? "BLE all devices on" : "BLE clean filtered view")
     }
 
     // MARK: - Top bar
@@ -1429,7 +1489,7 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .black, design: .monospaced))
                 .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
             line("MESH", model.ar.meshModeText + " · \(model.ar.persistedMeshCount) chunks")
-            line("BLE", "\(model.ble.bluetoothStateText) · \(model.ble.packetRate) pkt/s · \(model.targets.count) live")
+            line("BLE", "\(model.settings.bleSpamTitle) · \(model.ble.bluetoothStateText) · \(model.ble.packetRate) pkt/s · \(model.targets.count) live")
             line("UWB", model.uwb.statusText)
             line("TARGETS", "\(ts.count)")
             if let n = nearest {

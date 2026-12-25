@@ -93,4 +93,9 @@ open RoomPulse.xcodeproj
 - **Real LiDAR movement after-images**: opening **BARO HB** keeps the scanned room mesh as the static baseline. Live `sceneDepth` is compared against that baseline at about 8 Hz. Only high-confidence points that move closer / change by more than 0.18 m, sit farther than 0.4 m from the lens, and survive camera-jitter filtering spawn fading 3D ghosts at the actual world position of the moving person, hand, or object. Ghosts stay in world space and fade over about 3 seconds.
 - **Honest BARO HB**: the bottom-right radar shows only real movement blips. The footer and BARO HB panel show live ambient pressure delta in Pa, the real waveform, and a door-draft / pressure-wave trigger. **Re-Lock Baseline** snapshots the static room again.
 
+## Build 6
+
+- **One-tap BLE spam toggle**: a prominent **BLE: CLEAN** / **BLE: ALL** pill sits on the main HUD. CLEAN (default) keeps the filtered high-confidence static 3D markers and quiet startup. ALL disables that static/high-confidence filter so every live BLE device from `BLEScannerManager` renders immediately in 3D AR, HUD overlays, and the BLE radar.
+- **Rainbow LiDAR wireframe**: persisted room meshes stay visible through walls with scene-understanding occlusion still off. Wireframe triangles now render in vivid multi-color buckets from ARKit `ARMeshClassification` (floor, wall, ceiling, table, seat, door, window) and surface-normal rainbow hues, matching the iconic ARKit LiDAR look.
+
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.
