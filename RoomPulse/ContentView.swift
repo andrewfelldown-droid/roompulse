@@ -151,6 +151,14 @@ final class AppModel: ObservableObject {
         var newBlips: [RadarBlip] = []
         var bleMarkers: [BLEMarkerSnapshot] = []
         let viewBounds = ar.arView.bounds
+        // ARView can still be .zero on the first timer ticks after launch.
+        guard viewBounds.width.isFinite, viewBounds.height.isFinite,
+              viewBounds.width > 1, viewBounds.height > 1 else {
+            reticles = []
+            blips = []
+            ar.syncBLEMarkers([])
+            return
+        }
         let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
         lockedWalkHint = nil
 
@@ -175,11 +183,14 @@ final class AppModel: ObservableObject {
         var aimedID: String? = nil
         var aimedScore = Double.greatestFiniteMagnitude
         for t in visibleAR {
-            guard let world = t.worldPosition ?? ar.worldPosition(for: t), let proj = ar.project(world), !proj.behind else { continue }
+            guard let world = t.worldPosition ?? ar.worldPosition(for: t),
+                  world.x.isFinite, world.y.isFinite, world.z.isFinite,
+                  let proj = ar.project(world), !proj.behind,
+                  proj.point.x.isFinite, proj.point.y.isFinite else { continue }
             let dx = Double(proj.point.x - center.x)
             let dy = Double(proj.point.y - center.y)
             let score = hypot(dx, dy)
-            if score < 78 && score < aimedScore {
+            if score.isFinite && score < 78 && score < aimedScore {
                 aimedScore = score
                 aimedID = t.id
             }
@@ -189,22 +200,29 @@ final class AppModel: ObservableObject {
 
         for t in visibleAR {
             var bearing: Float? = nil
-            if let p = t.worldPosition {
+            if let p = t.worldPosition, p.x.isFinite, p.y.isFinite, p.z.isFinite {
                 bearing = SensorMath.relativeBearing(to: p, camera: cam)
-            } else if let dir = t.relativeDirection {
+            } else if let dir = t.relativeDirection, dir.x.isFinite, dir.z.isFinite {
                 bearing = atan2(dir.x, -dir.z)
-            } else if let yaw = t.worldYaw {
+            } else if let yaw = t.worldYaw, yaw.isFinite {
                 bearing = SensorMath.wrapAngle(yaw - SensorMath.cameraYaw(cam))
             }
-            if let b = bearing {
+            if let b = bearing, b.isFinite {
                 newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b, isPhoneDevice: t.isPhoneDevice || t.kind == .friend))
             }
 
-            guard let world = t.worldPosition ?? ar.worldPosition(for: t), let proj = ar.project(world) else { continue }
+            guard let world = t.worldPosition ?? ar.worldPosition(for: t),
+                  world.x.isFinite, world.y.isFinite, world.z.isFinite,
+                  let proj = ar.project(world),
+                  proj.point.x.isFinite, proj.point.y.isFinite else { continue }
             var pt = proj.point
-            if viewBounds.width > 0 {
-                pt.x = min(max(pt.x, 40), viewBounds.width - 40)
-                pt.y = min(max(pt.y, 120), viewBounds.height - 160)
+            let maxX = viewBounds.width - 40
+            let maxY = viewBounds.height - 160
+            if maxX >= 40 {
+                pt.x = min(max(pt.x, 40), maxX)
+            }
+            if maxY >= 120 {
+                pt.y = min(max(pt.y, 120), maxY)
             }
             let locked = lockedTargetID == t.id
             let aimed = aimedID == t.id
@@ -234,15 +252,27 @@ final class AppModel: ObservableObject {
     }
 
     private static func deoverlapLabels(_ items: [ReticleItem]) -> [ReticleItem] {
-        var labeled = items.filter { $0.showsLabel }.sorted { $0.point.y < $1.point.y }
-        let unlabeled = items.filter { !$0.showsLabel }
+        // `1..<count` traps when count is 0 (`1..<0` is an invalid Range). At launch,
+        // mapped BLE devices are empty, so the overlay list is often empty on the first ticks.
+        let finiteItems = items.filter { $0.point.x.isFinite && $0.point.y.isFinite }
+        guard finiteItems.count > 1 else { return finiteItems }
+        var labeled = finiteItems.filter { $0.showsLabel }.sorted { lhs, rhs in
+            if lhs.point.y == rhs.point.y { return lhs.point.x < rhs.point.x }
+            return lhs.point.y < rhs.point.y
+        }
+        let unlabeled = finiteItems.filter { !$0.showsLabel }
+        guard labeled.count > 1 else { return labeled + unlabeled }
         for i in 1..<labeled.count {
             let prev = labeled[i - 1]
             var current = labeled[i]
             let minGap: CGFloat = current.compactLabel ? 22 : 34
+            guard prev.point.x.isFinite, prev.point.y.isFinite,
+                  current.point.x.isFinite, current.point.y.isFinite else { continue }
             if abs(current.point.x - prev.point.x) < 120 && current.point.y - prev.point.y < minGap {
+                let shiftedY = prev.point.y + minGap
+                guard shiftedY.isFinite else { continue }
                 current = ReticleItem(id: current.id, kind: current.kind, text: current.text,
-                                      point: CGPoint(x: current.point.x, y: prev.point.y + minGap),
+                                      point: CGPoint(x: current.point.x, y: shiftedY),
                                       behind: current.behind, distance: current.distance,
                                       highlighted: current.highlighted, rssi: current.rssi,
                                       isPhoneDevice: current.isPhoneDevice, showsLabel: current.showsLabel,
