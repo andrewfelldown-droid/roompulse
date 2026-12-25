@@ -92,6 +92,9 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     private var meshBaselineSamples: [UUID: [SIMD3<Float>]] = [:]
 
     private var bleMarkers: [String: ModelEntity] = [:]
+    /// Last applied visual style per BLE marker so BLE: ALL does not rebuild meshes every HUD tick.
+    private var bleMarkerStyles: [String: BLEMarkerStyleKey] = [:]
+    private var bleBoxMeshes: [BLEBoxMeshKey: MeshResource] = [:]
 
     /// Latest camera transform (world). Updated every AR frame on the main thread.
     private(set) var cameraTransform: simd_float4x4 = matrix_identity_float4x4
@@ -158,20 +161,38 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         if trackingText != text { trackingText = text }
     }
 
-    private func applyMeshVisibility() {
-        // Custom persistent meshes replace the live debug overlay so rooms stay modeled
-        // after they leave the ~5 m instant LiDAR window.
-        arView.debugOptions.remove(.showSceneUnderstanding)
+    private func resolvedMeshPresentation() -> (show: Bool, mode: MeshViewMode, nativeWireframe: Bool) {
         let keepForBaro = barometerKeepsMesh
         let show = (meshVisible || keepForBaro) && (meshViewMode != .minimal || keepForBaro)
         let mode: MeshViewMode = (keepForBaro && meshViewMode == .minimal) ? .wireframe : meshViewMode
+        return (show, mode, show && mode == .wireframe)
+    }
+
+    private func applyMeshVisibility() {
+        let presentation = resolvedMeshPresentation()
+        if presentation.nativeWireframe {
+            // Hardware-accelerated ARKit LiDAR wireframe. Zero CPU mesh rebuilds.
+            arView.debugOptions.insert(.showSceneUnderstanding)
+        } else {
+            arView.debugOptions.remove(.showSceneUnderstanding)
+        }
+        // Custom persisted meshes are only used for X-Ray Glow. Wireframe mode stays on
+        // Apple's native overlay so ARMeshAnchor updates never stall the main thread.
+        let showCustom = presentation.show && !presentation.nativeWireframe
+        if showCustom && presentation.mode == .xrayGlow {
+            ensureCustomMeshesFromSession()
+        }
         for (_, chunk) in persistedMeshes {
-            chunk.apply(mode: mode, opacity: meshOpacity, visible: show)
+            chunk.apply(mode: presentation.mode, opacity: meshOpacity, visible: showCustom)
         }
     }
 
     func setMeshViewMode(_ mode: MeshViewMode) {
+        let previous = meshViewMode
         meshViewMode = mode
+        if mode == .xrayGlow, previous != .xrayGlow {
+            rebuildCustomMeshesFromSession()
+        }
     }
 
     func setMeshOpacity(_ opacity: Float) {
@@ -561,16 +582,31 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
 
     private func ingestMeshAnchors(_ anchors: [ARAnchor], force: Bool) {
         let now = Date().timeIntervalSinceReferenceDate
+        let presentation = resolvedMeshPresentation()
+        let rebuildCustom = presentation.show && presentation.mode == .xrayGlow
         for anchor in anchors {
             guard let mesh = anchor as? ARMeshAnchor else { continue }
-            if !force, let last = lastMeshRebuild[mesh.identifier], now - last < 0.35 { 
+            if !force, let last = lastMeshRebuild[mesh.identifier], now - last < 0.35 {
                 persistedMeshes[mesh.identifier]?.root.transform = Transform(matrix: mesh.transform)
                 continue
             }
-            rebuildPersistentMesh(mesh)
+            if rebuildCustom {
+                rebuildPersistentMesh(mesh)
+            } else {
+                ingestLightweightMesh(mesh)
+            }
             lastMeshRebuild[mesh.identifier] = now
         }
-        persistedMeshCount = persistedMeshes.count
+        persistedMeshCount = max(persistedMeshes.count, meshBaselineSamples.count)
+    }
+
+    /// Wireframe / Minimal: keep the static-room baseline without generating CPU meshes.
+    private func ingestLightweightMesh(_ anchor: ARMeshAnchor) {
+        if let chunk = persistedMeshes[anchor.identifier] {
+            chunk.root.transform = Transform(matrix: anchor.transform)
+        }
+        meshBaselineSamples[anchor.identifier] = LiDARMeshGeometry.sampledWorldPositions(from: anchor, step: 5)
+        ingestMeshBaseline(anchor)
     }
 
     private func rebuildPersistentMesh(_ anchor: ARMeshAnchor) {
@@ -583,13 +619,39 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             persistedMeshes[anchor.identifier] = chunk
         }
         chunk.root.transform = Transform(matrix: anchor.transform)
-        chunk.rebuild(from: anchor.geometry)
+        if let solid = LiDARMeshGeometry.triangleMesh(from: anchor.geometry) {
+            chunk.solid.model = ModelComponent(mesh: solid, materials: chunk.solid.model?.materials ?? [UnlitMaterial(color: .cyan)])
+        }
+        if let wire = LiDARMeshGeometry.wireframeMesh(from: anchor.geometry) {
+            chunk.wire.model = ModelComponent(mesh: wire, materials: chunk.wire.model?.materials ?? [UnlitMaterial(color: .cyan)])
+        }
         meshBaselineSamples[anchor.identifier] = LiDARMeshGeometry.sampledWorldPositions(from: anchor, step: 5)
         ingestMeshBaseline(anchor)
-        let keepForBaro = barometerKeepsMesh
-        let show = (meshVisible || keepForBaro) && (meshViewMode != .minimal || keepForBaro)
-        let mode: MeshViewMode = (keepForBaro && meshViewMode == .minimal) ? .wireframe : meshViewMode
-        chunk.apply(mode: mode, opacity: meshOpacity, visible: show)
+        let presentation = resolvedMeshPresentation()
+        let showCustom = presentation.show && !presentation.nativeWireframe
+        chunk.apply(mode: presentation.mode, opacity: meshOpacity, visible: showCustom)
+    }
+
+    private func rebuildCustomMeshesFromSession() {
+        guard let anchors = arView.session.currentFrame?.anchors else { return }
+        for anchor in anchors {
+            guard let mesh = anchor as? ARMeshAnchor else { continue }
+            rebuildPersistentMesh(mesh)
+            lastMeshRebuild[mesh.identifier] = Date().timeIntervalSinceReferenceDate
+        }
+        persistedMeshCount = max(persistedMeshes.count, meshBaselineSamples.count)
+    }
+
+    private func ensureCustomMeshesFromSession() {
+        guard let anchors = arView.session.currentFrame?.anchors else { return }
+        for anchor in anchors {
+            guard let mesh = anchor as? ARMeshAnchor else { continue }
+            if persistedMeshes[mesh.identifier]?.solid.model == nil {
+                rebuildPersistentMesh(mesh)
+                lastMeshRebuild[mesh.identifier] = Date().timeIntervalSinceReferenceDate
+            }
+        }
+        persistedMeshCount = max(persistedMeshes.count, meshBaselineSamples.count)
     }
 
     private func clearPersistedMeshes() {
@@ -619,21 +681,35 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                 marker.position = item.position
             }
             marker.isEnabled = true
-            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted || item.isTriggered, isPhone: item.isPhoneDevice, category: item.category, triggered: item.isTriggered, triggerLevel: item.triggerLevel)
+            let style = BLEMarkerStyleKey(
+                kind: item.kind,
+                highlighted: item.highlighted || item.isTriggered,
+                isPhone: item.isPhoneDevice,
+                category: item.category,
+                triggered: item.isTriggered,
+                triggerBucket: Int((min(max(item.triggerLevel, 0), 1) * 8).rounded())
+            )
+            if bleMarkerStyles[item.id] != style {
+                applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted || item.isTriggered, isPhone: item.isPhoneDevice, category: item.category, triggered: item.isTriggered, triggerLevel: item.triggerLevel)
+                bleMarkerStyles[item.id] = style
+            }
             let highlightScale: Float = item.isTriggered ? (1.18 + 0.12 * item.triggerLevel) : (item.highlighted ? 1.12 : 1.0)
-            marker.scale = SIMD3<Float>(repeating: highlightScale)
+            if abs(marker.scale.x - highlightScale) > 0.01 {
+                marker.scale = SIMD3<Float>(repeating: highlightScale)
+            }
         }
         for (id, marker) in bleMarkers where !seen.contains(id) {
             marker.removeFromParent()
             bleMarkers.removeValue(forKey: id)
+            bleMarkerStyles.removeValue(forKey: id)
         }
     }
 
     private func makeBLEMarker() -> ModelEntity {
-        let brick = ModelEntity(mesh: MeshResource.generateBox(size: SIMD3<Float>(0.07, 0.14, 0.012), cornerRadius: 0.006),
+        let brick = ModelEntity(mesh: cachedBLEBox(size: SIMD3<Float>(0.07, 0.14, 0.012), cornerRadius: 0.006),
                                 materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.13, blue: 0.20, alpha: 1))])
         brick.name = "rp-ble"
-        let glow = ModelEntity(mesh: MeshResource.generateBox(size: SIMD3<Float>(0.086, 0.156, 0.02), cornerRadius: 0.008),
+        let glow = ModelEntity(mesh: cachedBLEBox(size: SIMD3<Float>(0.086, 0.156, 0.02), cornerRadius: 0.008),
                                materials: [UnlitMaterial(color: UIColor(red: 1.0, green: 0.13, blue: 0.20, alpha: 0.22))])
         glow.name = "rp-ble-glow"
         brick.addChild(glow)
@@ -662,18 +738,26 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                 size = SIMD3<Float>(0.06, 0.06, 0.06)
             }
         }
-        marker.model?.mesh = MeshResource.generateBox(size: size, cornerRadius: 0.005)
+        marker.model?.mesh = cachedBLEBox(size: size, cornerRadius: 0.005)
         let coreAlpha: CGFloat = highlighted ? 1.0 : 0.92
         var core = UnlitMaterial(color: color.withAlphaComponent(coreAlpha))
         core.blending = .transparent(opacity: .init(floatLiteral: Float(coreAlpha)))
         marker.model?.materials = [core]
         if let glow = marker.children.first as? ModelEntity {
-            glow.model?.mesh = MeshResource.generateBox(size: size + SIMD3<Float>(0.016, 0.016, 0.01), cornerRadius: 0.007)
+            glow.model?.mesh = cachedBLEBox(size: size + SIMD3<Float>(0.016, 0.016, 0.01), cornerRadius: 0.007)
             let glowAlpha: CGFloat = triggered ? CGFloat(0.28 + 0.35 * min(max(triggerLevel, 0), 1)) : ((isPhone || category == .phone) ? (highlighted ? 0.38 : 0.24) : 0.16)
             var mat = UnlitMaterial(color: color.withAlphaComponent(glowAlpha))
             mat.blending = .transparent(opacity: .init(floatLiteral: Float(glowAlpha)))
             glow.model?.materials = [mat]
         }
+    }
+
+    private func cachedBLEBox(size: SIMD3<Float>, cornerRadius: Float) -> MeshResource {
+        let key = BLEBoxMeshKey(size: size, cornerRadius: cornerRadius)
+        if let cached = bleBoxMeshes[key] { return cached }
+        let mesh = MeshResource.generateBox(size: size, cornerRadius: cornerRadius)
+        bleBoxMeshes[key] = mesh
+        return mesh
     }
 
     /// Projects a world point to view coordinates. If the point is behind the camera, returns
@@ -1165,12 +1249,33 @@ private struct PlacedPinRecord {
     let entity: ModelEntity
 }
 
+private struct BLEMarkerStyleKey: Equatable {
+    let kind: TargetKind
+    let highlighted: Bool
+    let isPhone: Bool
+    let category: DeviceCategory
+    let triggered: Bool
+    let triggerBucket: Int
+}
+
+private struct BLEBoxMeshKey: Hashable {
+    let sx: Int
+    let sy: Int
+    let sz: Int
+    let radius: Int
+
+    init(size: SIMD3<Float>, cornerRadius: Float) {
+        sx = Int((size.x * 1000).rounded())
+        sy = Int((size.y * 1000).rounded())
+        sz = Int((size.z * 1000).rounded())
+        radius = Int((cornerRadius * 1000).rounded())
+    }
+}
+
 private final class PersistentMeshChunk {
     let root = Entity()
-    let solid = Entity()
-    let wire = Entity()
-    private var solidParts: [(entity: ModelEntity, color: UIColor)] = []
-    private var wireParts: [(entity: ModelEntity, color: UIColor)] = []
+    let solid = ModelEntity()
+    let wire = ModelEntity()
 
     init() {
         root.name = "rp-mesh"
@@ -1178,23 +1283,6 @@ private final class PersistentMeshChunk {
         wire.name = "rp-mesh"
         root.addChild(solid)
         root.addChild(wire)
-    }
-
-    func rebuild(from geometry: ARMeshGeometry) {
-        replaceParts(&solidParts, on: solid, with: LiDARMeshGeometry.rainbowSolidParts(from: geometry))
-        replaceParts(&wireParts, on: wire, with: LiDARMeshGeometry.rainbowWireframeParts(from: geometry))
-        if solidParts.isEmpty, let fallback = LiDARMeshGeometry.triangleMesh(from: geometry) {
-            let entity = ModelEntity(mesh: fallback, materials: [UnlitMaterial(color: UIColor(red: 0.18, green: 1.0, blue: 0.32, alpha: 1))])
-            entity.name = "rp-mesh"
-            solid.addChild(entity)
-            solidParts.append((entity, UIColor(red: 0.18, green: 1.0, blue: 0.32, alpha: 1)))
-        }
-        if wireParts.isEmpty, let fallback = LiDARMeshGeometry.wireframeMesh(from: geometry) {
-            let entity = ModelEntity(mesh: fallback, materials: [UnlitMaterial(color: UIColor(red: 0.12, green: 0.52, blue: 1.0, alpha: 1))])
-            entity.name = "rp-mesh"
-            wire.addChild(entity)
-            wireParts.append((entity, UIColor(red: 0.12, green: 0.52, blue: 1.0, alpha: 1)))
-        }
     }
 
     func apply(mode: MeshViewMode, opacity: Float, visible: Bool) {
@@ -1205,39 +1293,21 @@ private final class PersistentMeshChunk {
         case .wireframe:
             solid.isEnabled = false
             wire.isEnabled = true
-            restyle(wireParts, opacity: o)
+            var mat = UnlitMaterial(color: UIColor(red: 0.15, green: 1.0, blue: 0.85, alpha: CGFloat(o)))
+            mat.blending = .transparent(opacity: .init(floatLiteral: o))
+            wire.model?.materials = [mat]
         case .xrayGlow:
             solid.isEnabled = true
             wire.isEnabled = true
-            restyle(solidParts, opacity: min(o * 0.38, 1))
-            restyle(wireParts, opacity: min(o + 0.2, 1))
+            var fill = UnlitMaterial(color: UIColor(red: 0.55, green: 0.25, blue: 1.0, alpha: CGFloat(o * 0.38)))
+            fill.blending = .transparent(opacity: .init(floatLiteral: min(o * 0.38, 1)))
+            solid.model?.materials = [fill]
+            var glow = UnlitMaterial(color: UIColor(red: 0.35, green: 1.0, blue: 1.0, alpha: CGFloat(min(o + 0.2, 1))))
+            glow.blending = .transparent(opacity: .init(floatLiteral: min(o + 0.2, 1)))
+            wire.model?.materials = [glow]
         case .minimal:
             solid.isEnabled = false
             wire.isEnabled = false
-        }
-    }
-
-    private func replaceParts(
-        _ parts: inout [(entity: ModelEntity, color: UIColor)],
-        on parent: Entity,
-        with meshes: [LiDARColoredMeshPart]
-    ) {
-        for part in parts { part.entity.removeFromParent() }
-        parts.removeAll(keepingCapacity: true)
-        for mesh in meshes {
-            let entity = ModelEntity(mesh: mesh.mesh, materials: [UnlitMaterial(color: mesh.color)])
-            entity.name = "rp-mesh"
-            parent.addChild(entity)
-            parts.append((entity, mesh.color))
-        }
-    }
-
-    private func restyle(_ parts: [(entity: ModelEntity, color: UIColor)], opacity: Float) {
-        let o = min(max(opacity, 0.05), 1.0)
-        for part in parts {
-            var mat = UnlitMaterial(color: part.color.withAlphaComponent(CGFloat(o)))
-            mat.blending = .transparent(opacity: .init(floatLiteral: o))
-            part.entity.model?.materials = [mat]
         }
     }
 }
