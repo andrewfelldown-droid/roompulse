@@ -36,6 +36,10 @@ final class ModMenuSettings: ObservableObject {
         static let fusionAgreementWindowM: Double = 0.35
         static let radarMaxRangeM: Double = 12.0
         static let radarSweepSpeed: Double = 1.0
+        static let showPhones = true
+        static let showLaptops = true
+        static let showTVsSpeakers = true
+        static let showRoutersOther = true
     }
 
     private enum K {
@@ -103,6 +107,30 @@ final class ModMenuSettings: ObservableObject {
     @Published var radarMaxRangeM: Double = D.radarMaxRangeM { didSet { saveDouble(radarMaxRangeM, "radarMaxRangeM") } }
     @Published var radarSweepSpeed: Double = D.radarSweepSpeed { didSet { saveDouble(radarSweepSpeed, "radarSweepSpeed") } }
 
+    // MARK: BLE category visibility
+    @Published var showPhones: Bool = D.showPhones { didSet { saveBool(showPhones, "showPhones") } }
+    @Published var showLaptops: Bool = D.showLaptops { didSet { saveBool(showLaptops, "showLaptops") } }
+    @Published var showTVsSpeakers: Bool = D.showTVsSpeakers { didSet { saveBool(showTVsSpeakers, "showTVsSpeakers") } }
+    @Published var showRoutersOther: Bool = D.showRoutersOther { didSet { saveBool(showRoutersOther, "showRoutersOther") } }
+
+    func isCategoryVisible(_ category: DeviceCategory) -> Bool {
+        switch category {
+        case .phone: return showPhones
+        case .laptop: return showLaptops
+        case .tvSpeaker: return showTVsSpeakers
+        case .routerOther: return showRoutersOther
+        }
+    }
+
+    func toggleCategory(_ category: DeviceCategory) {
+        switch category {
+        case .phone: showPhones.toggle()
+        case .laptop: showLaptops.toggle()
+        case .tvSpeaker: showTVsSpeakers.toggle()
+        case .routerOther: showRoutersOther.toggle()
+        }
+    }
+
     init() {
         load()
         loading = false
@@ -141,6 +169,10 @@ final class ModMenuSettings: ObservableObject {
         fusionAgreementWindowM = clampD(loadDouble("fusionAgreementWindowM", D.fusionAgreementWindowM), 0.10, 1.50)
         radarMaxRangeM = clampD(loadDouble("radarMaxRangeM", D.radarMaxRangeM), 3.0, 25.0)
         radarSweepSpeed = clampD(loadDouble("radarSweepSpeed", D.radarSweepSpeed), 0.3, 2.5)
+        showPhones = loadBool("showPhones", D.showPhones)
+        showLaptops = loadBool("showLaptops", D.showLaptops)
+        showTVsSpeakers = loadBool("showTVsSpeakers", D.showTVsSpeakers)
+        showRoutersOther = loadBool("showRoutersOther", D.showRoutersOther)
     }
 
     /// Restore every toggle and slider to its default and persist.
@@ -174,6 +206,10 @@ final class ModMenuSettings: ObservableObject {
         fusionAgreementWindowM = D.fusionAgreementWindowM
         radarMaxRangeM = D.radarMaxRangeM
         radarSweepSpeed = D.radarSweepSpeed
+        showPhones = D.showPhones
+        showLaptops = D.showLaptops
+        showTVsSpeakers = D.showTVsSpeakers
+        showRoutersOther = D.showRoutersOther
     }
 
     private func saveBool(_ v: Bool, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }

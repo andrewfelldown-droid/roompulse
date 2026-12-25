@@ -15,6 +15,7 @@ struct ReticleItem: Identifiable {
     let isPhoneDevice: Bool
     let showsLabel: Bool
     let compactLabel: Bool
+    let isLocked: Bool
 }
 
 final class AppModel: ObservableObject {
@@ -49,6 +50,9 @@ final class AppModel: ObservableObject {
     @Published var lockedWalkHint: String? = nil
     @Published var pingSoundEnabled: Bool = false
     @Published var lockTrendCloser: Bool? = nil
+    @Published var ignoredDeviceIDs: Set<UUID> = []
+    @Published var wallArrowAngle: Double? = nil
+    @Published var wallArrowCloser: Bool? = nil
     private var lastLockedRSSI: Float? = nil
     private var lastProximityPingAt: Date = .distantPast
     private var lastSeenPressureSpike = false
@@ -63,6 +67,7 @@ final class AppModel: ObservableObject {
             self.uwb.cameraTransform = t
         }
         rf.attach(ar: ar)
+        ignoredDeviceIDs = Self.loadIgnoredIDs()
         // Apply settings after any change has been stored (objectWillChange fires before the change).
         settingsSub = settings.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -138,9 +143,44 @@ final class AppModel: ObservableObject {
 
     func allTargets() -> [SensorTarget] {
         var list = uwb.targets()
-        if bleOn { list += ble.targets() }
+        if bleOn { list += ble.targets().filter { isTargetVisible($0) } }
         if !uwbOn { list.removeAll { $0.isUWB } }
         return list
+    }
+
+    func visibleBLEDevices() -> [BLEScannerManager.Device] {
+        ble.visibleDevices().filter { device in
+            if device.id == lockedDeviceID { return true }
+            if ignoredDeviceIDs.contains(device.id) { return false }
+            return settings.isCategoryVisible(device.category)
+        }
+    }
+
+    func isTargetVisible(_ target: SensorTarget) -> Bool {
+        if target.isUWB { return true }
+        if let id = target.bleID, id == lockedDeviceID { return true }
+        if let id = target.bleID, ignoredDeviceIDs.contains(id) { return false }
+        return settings.isCategoryVisible(target.category)
+    }
+
+    func ignoreDevice(_ id: UUID) {
+        ignoredDeviceIDs.insert(id)
+        persistIgnoredIDs()
+        if lockedDeviceID == id { lockDevice(nil) }
+    }
+
+    func resetIgnoredDevices() {
+        ignoredDeviceIDs.removeAll()
+        persistIgnoredIDs()
+    }
+
+    private static func loadIgnoredIDs() -> Set<UUID> {
+        let raw = UserDefaults.standard.stringArray(forKey: "roompulse.ignoredBLE") ?? []
+        return Set(raw.compactMap(UUID.init(uuidString:)))
+    }
+
+    private func persistIgnoredIDs() {
+        UserDefaults.standard.set(ignoredDeviceIDs.map(\.uuidString), forKey: "roompulse.ignoredBLE")
     }
 
     /// Called by the HUD refresh timer (~15 Hz) to recompute projected reticles and radar blips.
@@ -190,6 +230,7 @@ final class AppModel: ObservableObject {
             reticles = []
             blips = []
             ar.syncBLEMarkers([])
+            wallArrowAngle = nil
             return
         }
         let center = CGPoint(x: viewBounds.midX, y: viewBounds.midY)
@@ -250,7 +291,7 @@ final class AppModel: ObservableObject {
                 bearing = SensorMath.wrapAngle(yaw - SensorMath.cameraYaw(cam))
             }
             if let b = bearing, b.isFinite {
-                newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b, isPhoneDevice: t.isPhoneDevice || t.kind == .friend))
+                newBlips.append(RadarBlip(id: t.id, kind: t.kind, distance: t.distance, bearing: b, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: lockedTargetID == t.id))
             }
 
             guard let world = t.worldPosition ?? ar.worldPosition(for: t),
@@ -270,7 +311,7 @@ final class AppModel: ObservableObject {
             let aimed = aimedID == t.id
             let highlighted = aimed || locked
             if t.kind != .uwb {
-                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend))
+                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend || locked, isLocked: locked))
             }
             let showsFull = highlighted
             let showsCompact = !showsFull && compactIDs.contains(t.id)
@@ -283,15 +324,49 @@ final class AppModel: ObservableObject {
                 text += " · " + String(format: "%.1fm", t.distance)
             }
             if proj.behind { text += " ◂ BEHIND" }
-            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, showsLabel: showsFull || showsCompact || t.isUWB, compactLabel: showsCompact))
+            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend || locked, showsLabel: showsFull || showsCompact || t.isUWB, compactLabel: showsCompact, isLocked: locked))
         }
 
         newReticles = Self.deoverlapLabels(newReticles)
         ar.syncBLEMarkers(bleOn ? bleMarkers : [])
         reticles = newReticles
         blips = newBlips
+        updateWallArrow(reticles: newReticles, center: center, aimedID: aimedID)
         tickProximityPing(aimedID: aimedID)
         handleRound2Events()
+    }
+
+    private func updateWallArrow(reticles: [ReticleItem], center: CGPoint, aimedID: String?) {
+        let focus: ReticleItem?
+        if let lockedTargetID {
+            focus = reticles.first(where: { $0.id == lockedTargetID })
+        } else if let aimedID {
+            focus = reticles.first(where: { $0.id == aimedID })
+        } else {
+            focus = nil
+        }
+        guard let focus, focus.point.x.isFinite, focus.point.y.isFinite,
+              center.x.isFinite, center.y.isFinite else {
+            wallArrowAngle = nil
+            return
+        }
+        let dx = Double(focus.point.x - center.x)
+        let dy = Double(focus.point.y - center.y)
+        let dist = hypot(dx, dy)
+        guard dist.isFinite else {
+            wallArrowAngle = nil
+            return
+        }
+        if lockedTargetID == nil && dist < 22 {
+            wallArrowAngle = nil
+            return
+        }
+        wallArrowAngle = atan2(dy, dx)
+        if lockedTargetID == nil {
+            wallArrowCloser = nil
+        } else {
+            wallArrowCloser = lockTrendCloser
+        }
     }
 
     private func updateLockTrend() {
@@ -360,7 +435,7 @@ final class AppModel: ObservableObject {
                                       behind: current.behind, distance: current.distance,
                                       highlighted: current.highlighted, rssi: current.rssi,
                                       isPhoneDevice: current.isPhoneDevice, showsLabel: current.showsLabel,
-                                      compactLabel: current.compactLabel)
+                                      compactLabel: current.compactLabel, isLocked: current.isLocked)
                 labeled[i] = current
             }
         }
@@ -436,7 +511,7 @@ struct ContentView: View {
             ARViewport(manager: model.ar)
                 .ignoresSafeArea()
 
-            AimCrosshair()
+            AimCrosshair(arrowAngle: model.wallArrowAngle, closer: model.wallArrowCloser)
                 .allowsHitTesting(false)
 
             // Through-wall reticles overlay (drawn above AR so LiDAR occlusion never hides them)
@@ -512,12 +587,18 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showDevices) {
             BLEDevicesView(
-                devices: model.ble.visibleDevices(),
+                devices: model.visibleBLEDevices(),
                 nameFor: { model.ble.displayName(for: $0) },
                 lockedID: model.lockedTargetID,
+                ignoredCount: model.ignoredDeviceIDs.count,
+                settings: model.settings,
                 onSelect: { device in
                     model.toggleDeviceLock(device.id)
                 },
+                onIgnore: { device in
+                    model.ignoreDevice(device.id)
+                },
+                onResetIgnored: { model.resetIgnoredDevices() },
                 onUnlock: { model.lockDevice(nil) },
                 onClose: { showDevices = false }
             )
@@ -580,6 +661,7 @@ struct ContentView: View {
             Text("TOOLS")
                 .font(.system(size: 10, weight: .black, design: .monospaced))
                 .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
+            CategoryFilterBar(settings: model.settings)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ToggleChip(title: "LiDAR Mesh", isOn: model.settings.lidarMeshEnabled) {
@@ -658,7 +740,7 @@ struct ContentView: View {
         Button {
             showDevices = true
         } label: {
-            Text("DEVICES \(model.ble.visibleDevices().count)")
+            Text("DEVICES \(model.visibleBLEDevices().count)")
                 .font(.system(size: 11, weight: .black, design: .monospaced))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -812,7 +894,7 @@ struct ContentView: View {
                 .font(.system(size: 10, weight: .black, design: .monospaced))
                 .foregroundColor(Color(red: 0.2, green: 1.0, blue: 0.9))
             line("MESH", model.ar.meshModeText + " · \(model.ar.persistedMeshCount) chunks")
-            line("BLE", "\(model.ble.bluetoothStateText) · \(model.ble.visibleDevices().count) dev")
+            line("BLE", "\(model.ble.bluetoothStateText) · \(model.visibleBLEDevices().count) dev")
             line("UWB", model.uwb.statusText)
             line("TARGETS", "\(ts.count)")
             if let n = nearest {
@@ -901,6 +983,9 @@ struct ToggleChip: View {
 }
 
 struct AimCrosshair: View {
+    var arrowAngle: Double? = nil
+    var closer: Bool? = nil
+
     var body: some View {
         ZStack {
             Rectangle()
@@ -912,6 +997,57 @@ struct AimCrosshair: View {
             Circle()
                 .stroke(Color.white.opacity(0.55), lineWidth: 1)
                 .frame(width: 28, height: 28)
+            if let angle = arrowAngle, angle.isFinite {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .black))
+                    .foregroundColor(arrowColor)
+                    .shadow(color: arrowColor.opacity(0.8), radius: 4)
+                    .rotationEffect(.radians(angle))
+                    .offset(x: CGFloat(cos(angle)) * 22, y: CGFloat(sin(angle)) * 22)
+            }
+        }
+    }
+
+    private var arrowColor: Color {
+        if closer == true { return Color(red: 1.0, green: 0.133, blue: 0.20) }
+        if closer == false { return Color(red: 0.25, green: 0.72, blue: 0.68) }
+        return Color.white.opacity(0.9)
+    }
+}
+
+struct CategoryFilterBar: View {
+    @ObservedObject var settings: ModMenuSettings
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(DeviceCategory.allCases) { category in
+                    let on = settings.isCategoryVisible(category)
+                    Button {
+                        settings.toggleCategory(category)
+                    } label: {
+                        Text(category.toggleTitle)
+                            .font(.system(size: 11, weight: .black, design: .monospaced))
+                            .lineLimit(1)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(on ? tint(category).opacity(0.9) : Color.white.opacity(0.12))
+                            .foregroundColor(on ? .black : .white)
+                            .clipShape(Capsule())
+                            .overlay(Capsule().stroke(tint(category).opacity(on ? 0.95 : 0.45), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func tint(_ category: DeviceCategory) -> Color {
+        switch category {
+        case .phone: return Color(red: 1.0, green: 0.133, blue: 0.20)
+        case .laptop: return Color(red: 0.25, green: 0.55, blue: 1.0)
+        case .tvSpeaker: return Color(red: 1.0, green: 0.72, blue: 0.18)
+        case .routerOther: return Color(red: 0.2, green: 0.85, blue: 0.78)
         }
     }
 }
@@ -922,19 +1058,19 @@ struct ReticleView: View {
     @State private var pulse = false
 
     private var color: Color {
-        if item.isPhoneDevice || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
+        if item.isPhoneDevice || item.isLocked || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
         switch item.kind {
         case .uwb: return Color(red: 1.0, green: 0.75, blue: 0.15)
         case .appleBLE, .ble, .friend: return Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.75)
         }
     }
 
-    private var phoneBoost: CGFloat { (item.isPhoneDevice || item.kind == .friend) ? 1.28 : 1.0 }
+    private var phoneBoost: CGFloat { (item.isPhoneDevice || item.isLocked || item.kind == .friend) ? 1.28 : 1.0 }
 
     var body: some View {
         VStack(spacing: 4) {
             ZStack {
-                if item.isPhoneDevice || item.kind == .friend {
+                if item.isPhoneDevice || item.isLocked || item.kind == .friend {
                     Circle()
                         .stroke(color.opacity(0.45), lineWidth: 3)
                         .frame(width: 92, height: 92)

@@ -9,6 +9,33 @@ struct BLEMapSample {
     var estimatedDistance: Float
 }
 
+enum DeviceCategory: String, CaseIterable, Identifiable {
+    case phone
+    case laptop
+    case tvSpeaker
+    case routerOther
+
+    var id: String { rawValue }
+
+    var badge: String {
+        switch self {
+        case .phone: return "PHONE"
+        case .laptop: return "LAPTOP"
+        case .tvSpeaker: return "TV/AUDIO"
+        case .routerOther: return "ROUTER/BLE"
+        }
+    }
+
+    var toggleTitle: String {
+        switch self {
+        case .phone: return "Phones"
+        case .laptop: return "Laptops"
+        case .tvSpeaker: return "TVs/Audio"
+        case .routerOther: return "Routers/Other"
+        }
+    }
+}
+
 /// Passive BLE scanner: listens to every advertising Bluetooth device nearby (unpaired),
 /// smooths RSSI, estimates distance, and tracks the camera heading where each device was loudest
 /// so it can be given an estimated world direction.
@@ -38,6 +65,8 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var samples: [BLEMapSample] = []
         var appleContinuityType: UInt8? = nil
         var isFastPair: Bool = false
+        var manufacturerID: UInt16? = nil
+        var category: DeviceCategory = .routerOther
     }
 
     @Published private(set) var devices: [Device] = []
@@ -132,8 +161,10 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         let now = Date()
         var isApple = false
         var appleKind = "BLE Device"
+        var manufacturerID: UInt16? = nil
         if let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, mfg.count >= 2 {
             let bytes = [UInt8](mfg)
+            manufacturerID = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
             // Company ID is little-endian; Apple = 0x004C -> 4C 00.
             if bytes[0] == 0x4C && bytes[1] == 0x00 {
                 isApple = true
@@ -171,11 +202,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                 d.appleContinuityType = appleType
             }
             if isFastPair { d.isFastPair = true }
-            d.isPhoneDevice = Self.isPhoneDevice(name: d.name ?? localName,
-                                                 isFriend: d.isFriend || isFriend,
-                                                 isApple: d.isApple,
-                                                 isFastPair: d.isFastPair,
-                                                 appleContinuityType: d.appleContinuityType)
+            if let manufacturerID { d.manufacturerID = manufacturerID }
             d.lastSeen = now
             // Track the heading where this device is loudest (peak hold with slow decay so it can adapt).
             let decayedPeak = d.peakRSSI - 0.15
@@ -188,6 +215,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             if isFriend { d.isFriend = true }
             if let fc = friendCallsign, !fc.isEmpty { d.friendCallsign = fc }
             if d.manufacturerFallback == "BLE Device" { d.manufacturerFallback = manufacturerFallback }
+            Self.applyCategory(&d)
             if let seq = pingSeq {
                 if let prev = d.pingSequence, seq != prev {
                     fireFriendPing(name: d.friendCallsign ?? "FRIEND")
@@ -213,11 +241,8 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.manufacturerFallback = manufacturerFallback
             d.appleContinuityType = Self.appleContinuityType(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
             d.isFastPair = isFastPair
-            d.isPhoneDevice = Self.isPhoneDevice(name: localName,
-                                                 isFriend: isFriend,
-                                                 isApple: isApple,
-                                                 isFastPair: isFastPair,
-                                                 appleContinuityType: d.appleContinuityType)
+            d.manufacturerID = manufacturerID
+            Self.applyCategory(&d)
             recordMappingSample(&d, rssi: rssi)
             store[id] = d
         }
@@ -317,25 +342,58 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         return bestCost.isFinite ? best : nil
     }
 
+    static func applyCategory(_ device: inout Device) {
+        device.category = classify(
+            name: device.name,
+            isFriend: device.isFriend,
+            isApple: device.isApple,
+            isFastPair: device.isFastPair,
+            manufacturerID: device.manufacturerID,
+            appleContinuityType: device.appleContinuityType
+        )
+        device.isPhoneDevice = device.category == .phone || device.isFriend
+    }
+
+    static func classify(name: String?,
+                         isFriend: Bool,
+                         isApple: Bool,
+                         isFastPair: Bool,
+                         manufacturerID: UInt16?,
+                         appleContinuityType: UInt8?) -> DeviceCategory {
+        if isFriend { return .phone }
+        let lowered = (name ?? "").lowercased()
+
+        let laptopHints = ["macbook", "imac", "mac mini", "mac studio", "ipad", "laptop", "desktop", "surface", "thinkpad", "victus", "pc"]
+        let tvHints = ["apple tv", "fire tv", "tv", "uhd", "oled", "roku", "chromecast", "bose", "sonos", "soundlink", "soundbar", "speaker", "homepod", "airpod", "buds", "headphones", "jbl", "beats", "sony"]
+        let routerHints = ["eero", "orbi", "unifi", "netgear", "asus", "linksys", "tp-link", "tplink", "starlink", "router", "gateway"]
+        let phoneHints = ["iphone", "phone", "pixel", "galaxy", "android", "oneplus"]
+        let applePhoneExclusions = ["watch", "airpods", "airpod", "macbook", "ipad", "homepod", "airtag", "tv"]
+        let samsungPhoneExclusions = ["tv", "watch", "buds", "refrigerator", "soundbar"]
+        let googlePhoneExclusions = ["nest", "home", "chromecast"]
+
+        if containsAny(lowered, tvHints) { return .tvSpeaker }
+        if containsAny(lowered, laptopHints) { return .laptop }
+        if containsAny(lowered, routerHints) { return .routerOther }
+
+        if isFastPair { return .phone }
+        if (isApple || appleContinuityType != nil) && !containsAny(lowered, applePhoneExclusions) { return .phone }
+        if manufacturerID == 0x0075 && !containsAny(lowered, samsungPhoneExclusions) { return .phone }
+        if manufacturerID == 0x00E0 && !containsAny(lowered, googlePhoneExclusions) { return .phone }
+        if containsAny(lowered, phoneHints) { return .phone }
+        if manufacturerID == 0x0006 { return .laptop }
+        return .routerOther
+    }
+
+    private static func containsAny(_ text: String, _ hints: [String]) -> Bool {
+        hints.contains(where: { text.contains($0) })
+    }
+
     static func isPhoneDevice(name: String?,
                               isFriend: Bool,
                               isApple: Bool,
                               isFastPair: Bool,
                               appleContinuityType: UInt8?) -> Bool {
-        let lowered = (name ?? "").lowercased()
-        let excluded = [
-            "tv", "bose", "soundlink", "refrigerator", "crystal uhd",
-            "watch", "airpods", "airpod", "speaker", "homepod",
-            "macbook", "imac", "mac mini", "mac studio", "ipad", "airtag"
-        ]
-        if excluded.contains(where: { lowered.contains($0) }) { return false }
-        if isFriend { return true }
-        if isFastPair { return true }
-        // Unnamed Apple Continuity packets (Nearby Info, AirDrop, Find My, Handoff)
-        // are treated as phones unless the advertised name is a known non-phone.
-        if isApple || appleContinuityType != nil { return true }
-        let phoneHints = ["iphone", "phone", "pixel", "galaxy", "android"]
-        return phoneHints.contains(where: { lowered.contains($0) })
+        classify(name: name, isFriend: isFriend, isApple: isApple, isFastPair: isFastPair, manufacturerID: isApple ? 0x004C : nil, appleContinuityType: appleContinuityType) == .phone || isFriend
     }
 
     /// Android Fast Pair advertises service UUID 0xFE2C.
@@ -458,7 +516,9 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                                 lastSeen: d.lastSeen,
                                 isApple: d.isApple,
                                 isPhoneDevice: d.isPhoneDevice,
-                                isMapped: d.isMapped)
+                                isMapped: d.isMapped,
+                                category: d.category,
+                                bleID: d.id)
         }
     }
 
