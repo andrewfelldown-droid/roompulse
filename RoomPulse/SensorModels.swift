@@ -38,6 +38,8 @@ struct SensorTarget: Identifiable, Equatable {
     var isApple: Bool
     var isPhoneDevice: Bool = false
     var isMapped: Bool = false
+    var category: DeviceCategory = .routerOther
+    var bleID: UUID? = nil
 
     var isUWB: Bool { kind == .uwb }
 }
