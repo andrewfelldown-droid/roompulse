@@ -178,6 +178,8 @@ struct ModMenuView: View {
             ModToggleRow(title: "Barometer", isOn: $settings.barometerEnabled)
             ModSliderRowD(title: "Pressure Spike Threshold", valueText: String(format: "%.3f kPa", settings.baroSpikeThresholdKPa),
                           value: $settings.baroSpikeThresholdKPa, range: 0.005...0.10)
+            ModSliderRowD(title: "Micro Sens", valueText: String(format: "%.1f Pa", settings.microSensitivityPa),
+                          value: $settings.microSensitivityPa, range: 1.5...20.0)
         }
     }
 

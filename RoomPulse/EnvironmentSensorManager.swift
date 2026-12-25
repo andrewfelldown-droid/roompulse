@@ -18,12 +18,21 @@ final class EnvironmentSensorManager: ObservableObject {
     @Published private(set) var pressureSpike = false
     @Published private(set) var barometerAvailable = false
 
+    /// Micro-barometer: Pascals relative to a slow rolling baseline.
+    @Published private(set) var baselinePa: Double = 0
+    @Published private(set) var microDeltaPa: Double = 0
+    @Published private(set) var microHistoryPa: [Double] = []
+    @Published private(set) var microPulseActive = false
+    @Published private(set) var lastPulsePeakPa: Double = 0
+    @Published private(set) var microPulseEventCount: Int = 0
+
     /// Incremented each time a NEW anomaly begins (rising edge), used to auto-drop markers.
     @Published private(set) var anomalyEventCount: Int = 0
 
     /// Round 4 mod settings.
     var anomalyThresholdUT: Float = 25
     var spikeThresholdKPa: Float = 0.02
+    var microSensitivityPa: Double = 4.0
     @Published private(set) var magnetometerEnabled = true
     @Published private(set) var barometerEnabled = true
 
@@ -34,6 +43,10 @@ final class EnvironmentSensorManager: ObservableObject {
     private var wasAnomaly = false
     private var pressureBaseline: Float? = nil
     private var lastSpikeTime = Date.distantPast
+    private var microBaselinePa: Double? = nil
+    private var lastMicroPulseTime = Date.distantPast
+    private let microHistoryLimit = 45
+    private let microBaselineAlpha = 0.04
     private var started = false
 
     func start() {
@@ -78,7 +91,18 @@ final class EnvironmentSensorManager: ObservableObject {
         } else {
             altimeter.stopRelativeAltitudeUpdates()
             pressureSpike = false
+            microPulseActive = false
         }
+    }
+
+    /// Instantly snap the micro-barometer baseline to the current pressure.
+    func rezeroMicroBaro() {
+        let current = baselinePa + microDeltaPa
+        guard current.isFinite, current > 0 else { return }
+        microBaselinePa = current
+        baselinePa = current
+        microDeltaPa = 0
+        microPulseActive = false
     }
 
     private func startMagnetometer() {
@@ -144,7 +168,9 @@ final class EnvironmentSensorManager: ObservableObject {
             guard let self = self, let data = data else { return }
             self.relativeAltitudeMeters = data.relativeAltitude.floatValue
             let kPa = data.pressure.floatValue
+            guard kPa.isFinite, kPa > 30, kPa < 120 else { return }
             self.pressureKPa = kPa
+            self.updateMicroBaro(kPa: Double(kPa))
             if let base = self.pressureBaseline {
                 let d = kPa - base
                 self.pressureDeltaKPa = d
@@ -161,6 +187,55 @@ final class EnvironmentSensorManager: ObservableObject {
             } else {
                 self.pressureBaseline = kPa
             }
+        }
+    }
+
+    private func updateMicroBaro(kPa: Double) {
+        let currentPa = kPa * 1000.0
+        guard currentPa.isFinite else { return }
+        if microBaselinePa == nil {
+            microBaselinePa = currentPa
+            baselinePa = currentPa
+            microDeltaPa = 0
+            appendMicroHistory(0)
+            return
+        }
+        guard var baseline = microBaselinePa, baseline.isFinite else {
+            microBaselinePa = currentPa
+            baselinePa = currentPa
+            return
+        }
+        let delta = currentPa - baseline
+        guard delta.isFinite else { return }
+        microDeltaPa = delta
+        baselinePa = baseline
+        appendMicroHistory(delta)
+
+        let threshold = min(max(microSensitivityPa, 1.5), 20.0)
+        if abs(delta) >= threshold && Date().timeIntervalSince(lastMicroPulseTime) > 1.8 {
+            microPulseActive = true
+            lastPulsePeakPa = delta
+            lastMicroPulseTime = Date()
+            microPulseEventCount += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                self?.microPulseActive = false
+            }
+        }
+
+        // Slow EMA so weather drift zeros out while fast air waves remain visible.
+        baseline = baseline * (1.0 - microBaselineAlpha) + currentPa * microBaselineAlpha
+        if baseline.isFinite {
+            microBaselinePa = baseline
+            baselinePa = baseline
+        }
+    }
+
+    private func appendMicroHistory(_ sample: Double) {
+        guard sample.isFinite else { return }
+        microHistoryPa.append(sample)
+        let extra = microHistoryPa.count - microHistoryLimit
+        if extra > 0 {
+            microHistoryPa.removeFirst(extra)
         }
     }
 }

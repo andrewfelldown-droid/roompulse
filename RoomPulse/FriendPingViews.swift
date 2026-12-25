@@ -149,12 +149,58 @@ struct FusionBarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(String(format: "MAG %.1fµT  Δ%+.1f", model.env.magneticFieldUT, model.env.magneticDeltaUT))
                         .foregroundColor(model.env.magneticAnomaly ? .orange : .white)
-                    Text(String(format: "BARO Δ%+.2fm  %.2fkPa%@", model.env.relativeAltitudeMeters, model.env.pressureKPa,
+                    Text(String(format: "BARO %+.1f Pa · Δ%+.2fm · %.2fkPa%@",
+                                model.env.microDeltaPa,
+                                model.env.relativeAltitudeMeters,
+                                model.env.pressureKPa,
                                 model.env.pressureSpike ? "  SPIKE" : ""))
-                        .foregroundColor(model.env.pressureSpike ? .yellow : .white)
+                        .foregroundColor(model.env.microPulseActive || model.env.pressureSpike ? .yellow : .white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                 }
                 .font(.system(size: 9, design: .monospaced))
                 Spacer()
+            }
+            HStack(spacing: 8) {
+                MicroBaroSparkline(samples: model.env.microHistoryPa, pulse: model.env.microPulseActive)
+                    .frame(width: 92, height: 28)
+                if model.env.microPulseActive {
+                    Text("PRESSURE PULSE")
+                        .font(.system(size: 9, weight: .black, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(red: 1.0, green: 0.25, blue: 0.75).opacity(0.9))
+                        .clipShape(Capsule())
+                }
+                Spacer(minLength: 4)
+                Button {
+                    model.env.rezeroMicroBaro()
+                    model.objectWillChange.send()
+                } label: {
+                    Text("Zero")
+                        .font(.system(size: 10, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.14))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            HStack(spacing: 8) {
+                Text("Micro Sens")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.8))
+                Slider(value: Binding(
+                    get: { model.settings.microSensitivityPa },
+                    set: { model.settings.microSensitivityPa = min(max($0, 1.5), 20.0) }
+                ), in: 1.5...20.0)
+                    .tint(Color(red: 0.2, green: 1.0, blue: 0.9))
+                Text(String(format: "%.1f Pa", model.settings.microSensitivityPa))
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundColor(Color(red: 1.0, green: 0.8, blue: 0.3))
+                    .frame(width: 48, alignment: .trailing)
             }
             ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
@@ -277,5 +323,43 @@ struct FusionBarView: View {
             Rectangle().fill(Color.white.opacity(0.8)).frame(width: 1, height: 12).offset(x: 60 * 0.25)
         }
         .frame(width: 60, height: 12)
+    }
+}
+
+/// Live micro-barometer sparkline centered on 0 Pa.
+struct MicroBaroSparkline: View {
+    let samples: [Double]
+    let pulse: Bool
+
+    var body: some View {
+        Canvas { ctx, size in
+            let midY = size.height / 2
+            var axis = Path()
+            axis.move(to: CGPoint(x: 0, y: midY))
+            axis.addLine(to: CGPoint(x: size.width, y: midY))
+            ctx.stroke(axis, with: .color(.white.opacity(0.25)), lineWidth: 1)
+
+            let finite = samples.filter { $0.isFinite }
+            guard finite.count > 1 else { return }
+            let peak = max(finite.map { abs($0) }.max() ?? 4, 4)
+            guard peak.isFinite, peak > 0, size.width > 1, size.height > 1 else { return }
+
+            var path = Path()
+            for (i, sample) in finite.enumerated() {
+                let x = size.width * CGFloat(i) / CGFloat(max(finite.count - 1, 1))
+                let y = midY - CGFloat(sample / peak) * (size.height * 0.42)
+                guard x.isFinite, y.isFinite else { continue }
+                if i == 0 {
+                    path.move(to: CGPoint(x: x, y: y))
+                } else {
+                    path.addLine(to: CGPoint(x: x, y: y))
+                }
+            }
+            let color = pulse ? Color(red: 1.0, green: 0.35, blue: 0.85) : Color(red: 0.2, green: 1.0, blue: 0.9)
+            ctx.stroke(path, with: .color(color), lineWidth: 1.4)
+        }
+        .background(Color.black.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke((pulse ? Color.orange : Color.cyan).opacity(0.55), lineWidth: 1))
     }
 }

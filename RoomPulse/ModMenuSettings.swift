@@ -29,6 +29,7 @@ final class ModMenuSettings: ObservableObject {
         static let magAnomalyThresholdUT: Double = 25.0
         static let barometerEnabled = true
         static let baroSpikeThresholdKPa: Double = 0.02
+        static let microSensitivityPa: Double = 4.0
         static let rfHeatmapEnabled = false
         static let rfCloudOpacity: Float = 0.35
         static let rfCloudSpacingMeters: Float = 0.35
@@ -95,6 +96,7 @@ final class ModMenuSettings: ObservableObject {
     // MARK: Barometer
     @Published var barometerEnabled: Bool = D.barometerEnabled { didSet { saveBool(barometerEnabled, "barometerEnabled") } }
     @Published var baroSpikeThresholdKPa: Double = D.baroSpikeThresholdKPa { didSet { saveDouble(baroSpikeThresholdKPa, "baroSpikeThresholdKPa") } }
+    @Published var microSensitivityPa: Double = D.microSensitivityPa { didSet { saveDouble(microSensitivityPa, "microSensitivityPa") } }
 
     // MARK: RF Heatmap
     @Published var rfHeatmapEnabled: Bool = D.rfHeatmapEnabled { didSet { saveBool(rfHeatmapEnabled, "rfHeatmapEnabled") } }
@@ -162,6 +164,7 @@ final class ModMenuSettings: ObservableObject {
         magAnomalyThresholdUT = clampD(loadDouble("magAnomalyThresholdUT", D.magAnomalyThresholdUT), 5.0, 100.0)
         barometerEnabled = loadBool("barometerEnabled", D.barometerEnabled)
         baroSpikeThresholdKPa = clampD(loadDouble("baroSpikeThresholdKPa", D.baroSpikeThresholdKPa), 0.005, 0.10)
+        microSensitivityPa = clampD(loadDouble("microSensitivityPa", D.microSensitivityPa), 1.5, 20.0)
         rfHeatmapEnabled = loadBool("rfHeatmapEnabled", D.rfHeatmapEnabled)
         rfCloudOpacity = clampF(loadFloat("rfCloudOpacity", D.rfCloudOpacity), 0.10, 0.80)
         rfCloudSpacingMeters = clampF(loadFloat("rfCloudSpacingMeters", D.rfCloudSpacingMeters), 0.15, 1.0)
@@ -199,6 +202,7 @@ final class ModMenuSettings: ObservableObject {
         magAnomalyThresholdUT = D.magAnomalyThresholdUT
         barometerEnabled = D.barometerEnabled
         baroSpikeThresholdKPa = D.baroSpikeThresholdKPa
+        microSensitivityPa = D.microSensitivityPa
         rfHeatmapEnabled = D.rfHeatmapEnabled
         rfCloudOpacity = D.rfCloudOpacity
         rfCloudSpacingMeters = D.rfCloudSpacingMeters
