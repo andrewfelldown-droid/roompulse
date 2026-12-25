@@ -404,11 +404,17 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     /// World position of a target. Uses exact UWB / refined BLE world position when available,
     /// otherwise places the BLE estimate along its peak-RSSI heading from the current camera.
     func worldPosition(for target: SensorTarget) -> SIMD3<Float>? {
-        if let p = target.worldPosition { return p }
-        guard let yaw = target.worldYaw else { return nil }
+        if let p = target.worldPosition {
+            guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return nil }
+            return p
+        }
+        guard let yaw = target.worldYaw, yaw.isFinite, target.distance.isFinite else { return nil }
         let cam = cameraTransform
         let origin = SensorMath.cameraPosition(cam)
-        return origin + SensorMath.direction(forYaw: yaw) * target.distance
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return nil }
+        let world = origin + SensorMath.direction(forYaw: yaw) * target.distance
+        guard world.x.isFinite, world.y.isFinite, world.z.isFinite else { return nil }
+        return world
     }
 
     // MARK: - Persistent LiDAR mesh
@@ -458,6 +464,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     func syncBLEMarkers(_ items: [BLEMarkerSnapshot]) {
         var seen = Set<String>()
         for item in items {
+            guard item.position.x.isFinite, item.position.y.isFinite, item.position.z.isFinite else { continue }
             seen.insert(item.id)
             let marker: ModelEntity
             if let existing = bleMarkers[item.id] {
@@ -517,13 +524,15 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         let inv = simd_inverse(cam)
         let local = inv * SIMD4<Float>(world.x, world.y, world.z, 1)
         let behind = local.z > 0 // ARKit camera looks down -Z
-        if !behind, let p = arView.project(world) {
+        if !behind, let p = arView.project(world), p.x.isFinite, p.y.isFinite {
             return (p, false)
         }
         // Behind: map lateral offset to left/right screen edge.
         let size = arView.bounds.size
-        let x: CGFloat = local.x >= 0 ? size.width - 36 : 36
+        guard size.width.isFinite, size.height.isFinite, size.width > 1, size.height > 1 else { return nil }
+        let x: CGFloat = local.x >= 0 ? max(size.width - 36, 0) : 36
         let y = size.height * 0.5
+        guard x.isFinite, y.isFinite else { return nil }
         return (CGPoint(x: x, y: y), true)
     }
 }

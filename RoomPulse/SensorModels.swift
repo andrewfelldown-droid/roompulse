@@ -65,6 +65,7 @@ enum SensorMath {
 
     /// Wrap angle to (-pi, pi].
     static func wrapAngle(_ a: Float) -> Float {
+        guard a.isFinite else { return 0 }
         var x = a
         while x > .pi { x -= 2 * .pi }
         while x <= -.pi { x += 2 * .pi }
