@@ -41,6 +41,10 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var meshVisible: Bool = true {
         didSet { applyMeshVisibility() }
     }
+    /// When Barometer mode is open, keep the scanned LiDAR room mesh on screen.
+    var barometerKeepsMesh: Bool = false {
+        didSet { applyMeshVisibility() }
+    }
     @Published private(set) var persistedMeshCount: Int = 0
     var meshViewMode: MeshViewMode = .wireframe {
         didSet { applyMeshVisibility() }
@@ -54,6 +58,9 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     private let orbAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private let meshAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private let bleAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    private let baroAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    private var baroTrails: [BaroTrailNode] = []
+    private let maxBaroTrails = 48
     private var orbs: [ModelEntity] = []
     private let maxOrbs = 24
     private var persistedMeshes: [UUID: PersistentMeshChunk] = [:]
@@ -73,6 +80,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         arView.scene.addAnchor(orbAnchor)
         arView.scene.addAnchor(meshAnchor)
         arView.scene.addAnchor(bleAnchor)
+        arView.scene.addAnchor(baroAnchor)
         arView.renderOptions.insert(.disableMotionBlur)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -123,9 +131,11 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         // Custom persistent meshes replace the live debug overlay so rooms stay modeled
         // after they leave the ~5 m instant LiDAR window.
         arView.debugOptions.remove(.showSceneUnderstanding)
-        let show = meshVisible && meshViewMode != .minimal
+        let keepForBaro = barometerKeepsMesh
+        let show = (meshVisible || keepForBaro) && (meshViewMode != .minimal || keepForBaro)
+        let mode: MeshViewMode = (keepForBaro && meshViewMode == .minimal) ? .wireframe : meshViewMode
         for (_, chunk) in persistedMeshes {
-            chunk.apply(mode: meshViewMode, opacity: meshOpacity, visible: show)
+            chunk.apply(mode: mode, opacity: meshOpacity, visible: show)
         }
     }
 
@@ -338,7 +348,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                                         relativeTo: nil)
         for h in hits {
             // Ignore our own orbs / markers.
-            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" { continue }
+            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" || h.entity.name == "rp-baro" { continue }
             let d = simd_distance(h.position, origin)
             if d > 0.1 { return (h.position, d) }
         }
@@ -543,7 +553,10 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         if let wire = LiDARMeshGeometry.wireframeMesh(from: anchor.geometry) {
             chunk.wire.model = ModelComponent(mesh: wire, materials: chunk.wire.model?.materials ?? [UnlitMaterial(color: .cyan)])
         }
-        chunk.apply(mode: meshViewMode, opacity: meshOpacity, visible: meshVisible && meshViewMode != .minimal)
+        let keepForBaro = barometerKeepsMesh
+        let show = (meshVisible || keepForBaro) && (meshViewMode != .minimal || keepForBaro)
+        let mode: MeshViewMode = (keepForBaro && meshViewMode == .minimal) ? .wireframe : meshViewMode
+        chunk.apply(mode: mode, opacity: meshOpacity, visible: show)
     }
 
     private func clearPersistedMeshes() {
@@ -568,7 +581,9 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                 bleAnchor.addChild(marker)
                 bleMarkers[item.id] = marker
             }
-            marker.position = item.position
+            if simd_distance(marker.position, item.position) > 0.012 {
+                marker.position = item.position
+            }
             marker.isEnabled = true
             applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted || item.isTriggered, isPhone: item.isPhoneDevice, category: item.category, triggered: item.isTriggered, triggerLevel: item.triggerLevel)
             let highlightScale: Float = item.isTriggered ? (1.18 + 0.12 * item.triggerLevel) : (item.highlighted ? 1.12 : 1.0)
@@ -645,6 +660,97 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         guard x.isFinite, y.isFinite else { return nil }
         return (CGPoint(x: x, y: y), true)
     }
+
+    // MARK: - Barometer movement after-image
+
+    /// Drops a short fading ghost/ripple trail in the scanned room when a pressure wave fires.
+    func placeBaroAfterImage(cameraTransform: simd_float4x4, intensity: Float) {
+        let origin = SensorMath.cameraPosition(cameraTransform)
+        var forward = SensorMath.cameraForward(cameraTransform)
+        guard origin.x.isFinite, origin.y.isFinite, origin.z.isFinite else { return }
+        let len = simd_length(forward)
+        guard len > 1e-4 else { return }
+        forward /= len
+        let strength = min(max(intensity, 0.15), 1)
+        let hit = centerRayHit()?.position
+        let count = 5
+        for i in 0..<count {
+            let t = Float(i) / Float(max(count - 1, 1))
+            var point = origin + forward * (0.45 + t * 1.6)
+            if let hit, hit.x.isFinite {
+                point = origin + (hit - origin) * (0.25 + t * 0.7)
+            }
+            point.y += 0.04 * sin(t * Float.pi)
+            guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { continue }
+            spawnBaroTrailNode(at: point, intensity: strength * (1 - t * 0.35), delay: TimeInterval(i) * 0.08)
+        }
+        tickBaroAfterImages()
+    }
+
+    func tickBaroAfterImages() {
+        let now = Date()
+        var kept: [BaroTrailNode] = []
+        for node in baroTrails {
+            let age = max(0, now.timeIntervalSince(node.born))
+            if age >= node.lifetime {
+                node.entity.removeFromParent()
+                continue
+            }
+            let remain = min(max(Float(1 - age / node.lifetime), 0), 1)
+            let alpha = max(0, node.baseAlpha * remain * remain)
+            applyBaroTrailOpacity(node.entity, alpha: alpha)
+            let scale = 1 + Float(age) * 0.18
+            node.entity.scale = SIMD3<Float>(repeating: scale)
+            kept.append(node)
+        }
+        baroTrails = kept
+    }
+
+    func clearBaroAfterImages() {
+        for node in baroTrails { node.entity.removeFromParent() }
+        baroTrails.removeAll()
+    }
+
+    private func spawnBaroTrailNode(at position: SIMD3<Float>, intensity: Float, delay: TimeInterval) {
+        let radius: Float = 0.07 + 0.08 * intensity
+        let alpha = 0.22 + 0.28 * intensity
+        let color = UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: CGFloat(alpha))
+        var core = UnlitMaterial(color: color)
+        core.blending = .transparent(opacity: .init(floatLiteral: alpha))
+        let node = ModelEntity(mesh: MeshResource.generateSphere(radius: radius), materials: [core])
+        node.name = "rp-baro"
+        node.position = position
+        var haloMat = UnlitMaterial(color: UIColor(red: 0.85, green: 0.45, blue: 1.0, alpha: CGFloat(alpha * 0.45)))
+        haloMat.blending = .transparent(opacity: .init(floatLiteral: alpha * 0.45))
+        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: radius * 1.55), materials: [haloMat])
+        halo.name = "rp-baro"
+        node.addChild(halo)
+        baroAnchor.addChild(node)
+        baroTrails.append(BaroTrailNode(entity: node, born: Date().addingTimeInterval(delay), lifetime: 3.6, baseAlpha: alpha))
+        if baroTrails.count > maxBaroTrails {
+            baroTrails.removeFirst().entity.removeFromParent()
+        }
+    }
+
+    private func applyBaroTrailOpacity(_ entity: ModelEntity, alpha: Float) {
+        let a = min(max(alpha, 0), 1)
+        var core = UnlitMaterial(color: UIColor(red: 0.45, green: 0.95, blue: 1.0, alpha: CGFloat(a)))
+        core.blending = .transparent(opacity: .init(floatLiteral: a))
+        entity.model?.materials = [core]
+        if let halo = entity.children.first as? ModelEntity {
+            let h = a * 0.45
+            var mat = UnlitMaterial(color: UIColor(red: 0.85, green: 0.45, blue: 1.0, alpha: CGFloat(h)))
+            mat.blending = .transparent(opacity: .init(floatLiteral: h))
+            halo.model?.materials = [mat]
+        }
+    }
+}
+
+private struct BaroTrailNode {
+    let entity: ModelEntity
+    let born: Date
+    let lifetime: TimeInterval
+    let baseAlpha: Float
 }
 
 struct BLEMarkerSnapshot {
