@@ -12,7 +12,7 @@ struct BLEMapSample {
 enum DeviceCategory: String, CaseIterable, Identifiable {
     case phone
     case laptop
-    case tvSpeaker
+    case tvAudio
     case routerOther
 
     var id: String { rawValue }
@@ -21,7 +21,7 @@ enum DeviceCategory: String, CaseIterable, Identifiable {
         switch self {
         case .phone: return "PHONE"
         case .laptop: return "LAPTOP"
-        case .tvSpeaker: return "TV/AUDIO"
+        case .tvAudio: return "TV/AUDIO"
         case .routerOther: return "ROUTER/BLE"
         }
     }
@@ -30,7 +30,7 @@ enum DeviceCategory: String, CaseIterable, Identifiable {
         switch self {
         case .phone: return "Phones"
         case .laptop: return "Laptops"
-        case .tvSpeaker: return "TVs/Audio"
+        case .tvAudio: return "TVs/Audio"
         case .routerOther: return "Routers/Other"
         }
     }
@@ -67,6 +67,16 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         var isFastPair: Bool = false
         var manufacturerID: UInt16? = nil
         var category: DeviceCategory = .routerOther
+        var manufacturerBytes: [UInt8] = []
+        var mfgHex: String = ""
+        var serviceUUIDs: [String] = []
+        var phoneScore: Int = 0
+        var phoneTriggers: [String] = []
+        var packetCount: Int = 0
+        var rssiWindow: [Float] = []
+        var isConnectable: Bool = false
+        var appearance: UInt16? = nil
+        var categoryOverride: DeviceCategory? = nil
     }
 
     @Published private(set) var devices: [Device] = []
@@ -95,10 +105,13 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     private var store: [UUID: Device] = [:]
     private var pruneTimer: Timer?
     private let staleAfter: TimeInterval = 12
+    private var categoryOverrides: [UUID: DeviceCategory] = [:]
+    private let overrideDefaultsKey = "roompulse.bleCategoryOverride"
     static let roomPulseService = CBUUID(string: "7A4E91B0-4F12-4C8A-9E31-5D82A4F0B1C3")
 
     override init() {
         super.init()
+        categoryOverrides = Self.loadOverrides()
     }
 
     func start() {
@@ -174,7 +187,13 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name
         let tx = (advertisementData[CBAdvertisementDataTxPowerLevelKey] as? NSNumber)?.floatValue
         let manufacturerFallback = Self.manufacturerLabel(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, isApple: isApple, appleKind: appleKind)
-        let isFastPair = Self.advertisementHasFastPair(advertisementData)
+        let isFastPair = Self.advertisementHasService(advertisementData, uuid: "FE2C")
+        let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+        let mfgBytes = mfgData.map { [UInt8]($0) } ?? []
+        let mfgHex = Self.formatMfgHex(mfgBytes)
+        let serviceUUIDs = Self.serviceUUIDStrings(advertisementData)
+        let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? false
+        let appearance = Self.advertisementAppearance(advertisementData)
 
         // RoomPulse Friend Beacon detection: service UUID or "RP:" local-name prefix.
         var isFriend = false
@@ -203,6 +222,18 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             }
             if isFastPair { d.isFastPair = true }
             if let manufacturerID { d.manufacturerID = manufacturerID }
+            if !mfgBytes.isEmpty {
+                d.manufacturerBytes = mfgBytes
+                d.mfgHex = mfgHex
+            }
+            if !serviceUUIDs.isEmpty { d.serviceUUIDs = serviceUUIDs }
+            d.isConnectable = d.isConnectable || isConnectable
+            if let appearance { d.appearance = appearance }
+            d.packetCount += 1
+            d.rssiWindow.append(rssi)
+            let extraRSSI = d.rssiWindow.count - 10
+            if extraRSSI > 0 { d.rssiWindow.removeFirst(extraRSSI) }
+            d.categoryOverride = categoryOverrides[id]
             d.lastSeen = now
             // Track the heading where this device is loudest (peak hold with slow decay so it can adapt).
             let decayedPeak = d.peakRSSI - 0.15
@@ -242,6 +273,14 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             d.appleContinuityType = Self.appleContinuityType(advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data)
             d.isFastPair = isFastPair
             d.manufacturerID = manufacturerID
+            d.manufacturerBytes = mfgBytes
+            d.mfgHex = mfgHex
+            d.serviceUUIDs = serviceUUIDs
+            d.isConnectable = isConnectable
+            d.appearance = appearance
+            d.packetCount = 1
+            d.rssiWindow = [rssi]
+            d.categoryOverride = categoryOverrides[id]
             Self.applyCategory(&d)
             recordMappingSample(&d, rssi: rssi)
             store[id] = d
@@ -343,67 +382,141 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     }
 
     static func applyCategory(_ device: inout Device) {
-        device.category = classify(
-            name: device.name,
-            isFriend: device.isFriend,
-            isApple: device.isApple,
-            isFastPair: device.isFastPair,
-            manufacturerID: device.manufacturerID,
-            appleContinuityType: device.appleContinuityType
-        )
-        device.isPhoneDevice = device.category == .phone || device.isFriend
+        let scored = scorePhone(device)
+        device.phoneScore = scored.score
+        device.phoneTriggers = scored.triggers
+        if let override = device.categoryOverride {
+            device.category = override
+        } else {
+            device.category = classify(device, score: scored.score)
+        }
+        device.isPhoneDevice = device.category == .phone || (device.isFriend && device.categoryOverride == nil)
     }
 
-    static func classify(name: String?,
-                         isFriend: Bool,
-                         isApple: Bool,
-                         isFastPair: Bool,
-                         manufacturerID: UInt16?,
-                         appleContinuityType: UInt8?) -> DeviceCategory {
-        if isFriend { return .phone }
-        let lowered = (name ?? "").lowercased()
-
-        let laptopHints = ["macbook", "imac", "mac mini", "mac studio", "ipad", "laptop", "desktop", "surface", "thinkpad", "victus", "pc"]
-        let tvHints = ["apple tv", "fire tv", "tv", "uhd", "oled", "roku", "chromecast", "bose", "sonos", "soundlink", "soundbar", "speaker", "homepod", "airpod", "buds", "headphones", "jbl", "beats", "sony"]
+    static func classify(_ device: Device, score: Int) -> DeviceCategory {
+        if device.isFriend { return .phone }
+        if isTVAudioDisqualified(device) { return .tvAudio }
+        let lowered = (device.name ?? "").lowercased()
+        let laptopHints = ["macbook", "imac", "mac mini", "mac studio", "ipad", "laptop", "desktop", "surface", "thinkpad", "victus"]
         let routerHints = ["eero", "orbi", "unifi", "netgear", "asus", "linksys", "tp-link", "tplink", "starlink", "router", "gateway"]
-        let phoneHints = ["iphone", "phone", "pixel", "galaxy", "android", "oneplus"]
-        let applePhoneExclusions = ["watch", "airpods", "airpod", "macbook", "ipad", "homepod", "airtag", "tv"]
-        let samsungPhoneExclusions = ["tv", "watch", "buds", "refrigerator", "soundbar"]
-        let googlePhoneExclusions = ["nest", "home", "chromecast"]
-
-        if containsAny(lowered, tvHints) { return .tvSpeaker }
-        if containsAny(lowered, laptopHints) { return .laptop }
+        if containsAny(lowered, laptopHints) || device.manufacturerID == 0x0006 { return .laptop }
         if containsAny(lowered, routerHints) { return .routerOther }
-
-        if isFastPair { return .phone }
-        if (isApple || appleContinuityType != nil) && !containsAny(lowered, applePhoneExclusions) { return .phone }
-        if manufacturerID == 0x0075 && !containsAny(lowered, samsungPhoneExclusions) { return .phone }
-        if manufacturerID == 0x00E0 && !containsAny(lowered, googlePhoneExclusions) { return .phone }
-        if containsAny(lowered, phoneHints) { return .phone }
-        if manufacturerID == 0x0006 { return .laptop }
+        if score >= 2 { return .phone }
         return .routerOther
+    }
+
+    static func isTVAudioDisqualified(_ device: Device) -> Bool {
+        let lowered = (device.name ?? "").lowercased()
+        let tvHints = ["[tv]", "tv", "qled", "oled", "uhd", "crystal", "frame", "soundbar", "roku", "sonos", "apple tv", "firetv", "fire tv", "chromecast", "bravia", "vizio", "lg webos", "homepod", "echo", "bose", "jbl", "airpods", "airpod", "beats"]
+        if containsAny(lowered, tvHints) { return true }
+        if device.manufacturerID == 0x0075, device.manufacturerBytes.count >= 3 {
+            let subtype = device.manufacturerBytes[2]
+            if subtype == 0x42 || subtype == 0x09 { return true }
+        }
+        if device.manufacturerID == 0x004C, device.manufacturerBytes.count >= 3, device.manufacturerBytes[2] == 0x09 {
+            return true
+        }
+        return false
+    }
+
+    static func scorePhone(_ device: Device) -> (score: Int, triggers: [String]) {
+        if isTVAudioDisqualified(device) { return (0, []) }
+        var score = 0
+        var triggers: [String] = []
+        let lowered = (device.name ?? "").lowercased()
+        let applePhoneTypes: Set<UInt8> = [0x10, 0x0F, 0x05, 0x0C, 0x07, 0x12]
+        if device.manufacturerID == 0x004C, device.manufacturerBytes.count >= 3,
+           applePhoneTypes.contains(device.manufacturerBytes[2]) {
+            score += 2
+            triggers.append(String(format: "Apple 0x%02X", device.manufacturerBytes[2]))
+        } else if device.isApple || device.appleContinuityType != nil {
+            score += 2
+            triggers.append("Apple Continuity")
+        }
+
+        let androidServices = ["FE2C", "FEF3", "FE9F", "FD6F"]
+        let hasAndroidService = device.serviceUUIDs.contains(where: { uuid in
+            androidServices.contains(where: { uuid.uppercased().contains($0) })
+        })
+        if hasAndroidService || device.isFastPair || device.manufacturerID == 0x00E0 {
+            score += 2
+            triggers.append("Android BLE")
+        } else if device.manufacturerID == 0x0075 {
+            let subtype = device.manufacturerBytes.count >= 3 ? device.manufacturerBytes[2] : 0
+            if subtype != 0x42 && subtype != 0x09 {
+                score += 2
+                triggers.append("Samsung Mobile")
+            }
+        }
+
+        let phoneHints = ["iphone", "galaxy", "pixel", "oneplus", "xiaomi", "redmi", "motorola", "nothing", "android", "'s phone"]
+        if containsAny(lowered, phoneHints) || device.appearance == 0x0040 {
+            score += 2
+            triggers.append("Phone Name/App")
+        }
+
+        if device.rssiWindow.count >= 4 {
+            let finite = device.rssiWindow.filter { $0.isFinite }
+            if let mn = finite.min(), let mx = finite.max(), (mx - mn) >= 5 {
+                score += 1
+                triggers.append("RSSI Motion")
+            }
+        }
+
+        let mobileSignature = device.isApple || device.manufacturerID == 0x00E0 || device.manufacturerID == 0x0075 || device.isFastPair
+        if mobileSignature && (device.isConnectable || device.txPower != nil) {
+            score += 1
+            triggers.append("Mobile Beacon")
+        }
+        if device.isFriend {
+            score += 2
+            triggers.append("RoomPulse Friend")
+        }
+        return (score, triggers)
     }
 
     private static func containsAny(_ text: String, _ hints: [String]) -> Bool {
         hints.contains(where: { text.contains($0) })
     }
 
-    static func isPhoneDevice(name: String?,
-                              isFriend: Bool,
-                              isApple: Bool,
-                              isFastPair: Bool,
-                              appleContinuityType: UInt8?) -> Bool {
-        classify(name: name, isFriend: isFriend, isApple: isApple, isFastPair: isFastPair, manufacturerID: isApple ? 0x004C : nil, appleContinuityType: appleContinuityType) == .phone || isFriend
-    }
-
-    /// Android Fast Pair advertises service UUID 0xFE2C.
-    private static func advertisementHasFastPair(_ advertisementData: [String: Any]) -> Bool {
-        let fastPair = CBUUID(string: "FE2C")
+    private static func advertisementHasService(_ advertisementData: [String: Any], uuid: String) -> Bool {
+        let target = CBUUID(string: uuid)
         let lists: [[CBUUID]] = [
             (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [],
             (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID]) ?? []
         ]
-        return lists.contains(where: { $0.contains(fastPair) })
+        return lists.contains(where: { $0.contains(target) })
+    }
+
+    private static func serviceUUIDStrings(_ advertisementData: [String: Any]) -> [String] {
+        let lists: [[CBUUID]] = [
+            (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [],
+            (advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID]) ?? []
+        ]
+        var out: [String] = []
+        for list in lists {
+            for uuid in list where !out.contains(uuid.uuidString) {
+                out.append(uuid.uuidString)
+            }
+        }
+        return out
+    }
+
+    private static func advertisementAppearance(_ advertisementData: [String: Any]) -> UInt16? {
+        if let n = advertisementData["kCBAdvDataAppearance"] as? NSNumber { return n.uint16Value }
+        if let data = advertisementData["kCBAdvDataAppearance"] as? Data, data.count >= 2 {
+            let bytes = [UInt8](data)
+            return UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+        }
+        return nil
+    }
+
+    static func formatMfgHex(_ bytes: [UInt8]) -> String {
+        guard bytes.count >= 2 else { return "" }
+        let company = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+        let rest = bytes.dropFirst(2).map { String(format: "%02X", $0) }.joined(separator: " ")
+        if rest.isEmpty { return String(format: "%04X", company) }
+        return String(format: "%04X: %@", company, rest)
     }
 
     private static func appleContinuityType(_ data: Data?) -> UInt8? {
@@ -419,8 +532,68 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             return "FRIEND"
         }
         if let name = device.name, !name.isEmpty { return name }
+        if device.category == .tvAudio, device.manufacturerID == 0x0075 { return "Samsung TV" }
+        if device.manufacturerID == 0x004C, device.manufacturerBytes.count >= 3 {
+            return String(format: "iPhone/Apple (0x%02X)", device.manufacturerBytes[2])
+        }
+        if device.isFastPair || device.serviceUUIDs.contains(where: { $0.uppercased().contains("FE2C") }) {
+            return "Android (FE2C)"
+        }
+        if device.serviceUUIDs.contains(where: { $0.uppercased().contains("FEF3") || $0.uppercased().contains("FE9F") }) {
+            return "Android (Nearby)"
+        }
         if device.isApple { return device.appleKind }
-        return device.manufacturerFallback
+        if device.manufacturerFallback != "BLE Device" { return device.manufacturerFallback }
+        let short = device.id.uuidString.replacingOccurrences(of: "-", with: "")
+        let suffix = short.suffix(4)
+        return "BLE-\(suffix)"
+    }
+
+    func setCategoryOverride(_ id: UUID, category: DeviceCategory?) {
+        if let category {
+            categoryOverrides[id] = category
+        } else {
+            categoryOverrides.removeValue(forKey: id)
+        }
+        persistOverrides()
+        if var device = store[id] {
+            device.categoryOverride = category
+            Self.applyCategory(&device)
+            store[id] = device
+            publish()
+        }
+    }
+
+    func bleLogText() -> String {
+        let rows = devices.sorted { $0.smoothedRSSI > $1.smoothedRSSI }
+        var lines = ["RoomPulse BLE Log", "devices: \(rows.count)"]
+        for d in rows {
+            let name = displayName(for: d)
+            let triggers = d.phoneTriggers.isEmpty ? "-" : d.phoneTriggers.joined(separator: ", ")
+            let services = d.serviceUUIDs.isEmpty ? "-" : d.serviceUUIDs.joined(separator: ",")
+            let mfg = d.mfgHex.isEmpty ? "-" : d.mfgHex
+            lines.append("\(name) | \(d.category.badge) | score \(d.phoneScore) | \(triggers) | mfg \(mfg) | svc \(services) | \(String(format: "%.0f", d.smoothedRSSI)) dBm | pkts \(d.packetCount)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func loadOverrides() -> [UUID: DeviceCategory] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: "roompulse.bleCategoryOverride") as? [String: String] else { return [:] }
+        var out: [UUID: DeviceCategory] = [:]
+        for (key, value) in raw {
+            if let id = UUID(uuidString: key), let category = DeviceCategory(rawValue: value) {
+                out[id] = category
+            }
+        }
+        return out
+    }
+
+    private func persistOverrides() {
+        var raw: [String: String] = [:]
+        for (id, category) in categoryOverrides {
+            raw[id.uuidString] = category.rawValue
+        }
+        UserDefaults.standard.set(raw, forKey: overrideDefaultsKey)
     }
 
     /// Best-effort label from Apple Continuity packet type (first byte after company ID).
