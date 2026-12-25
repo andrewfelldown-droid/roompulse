@@ -598,12 +598,17 @@ struct ContentView: View {
                 nameFor: { model.ble.displayName(for: $0) },
                 lockedID: model.lockedTargetID,
                 ignoredCount: model.ignoredDeviceIDs.count,
+                logText: { model.ble.bleLogText() },
                 settings: model.settings,
                 onSelect: { device in
                     model.toggleDeviceLock(device.id)
                 },
                 onIgnore: { device in
                     model.ignoreDevice(device.id)
+                },
+                onRetag: { device, category in
+                    model.ble.setCategoryOverride(device.id, category: category)
+                    model.objectWillChange.send()
                 },
                 onResetIgnored: { model.resetIgnoredDevices() },
                 onUnlock: { model.lockDevice(nil) },
@@ -1057,7 +1062,7 @@ struct CategoryFilterBar: View {
         switch category {
         case .phone: return Color(red: 1.0, green: 0.133, blue: 0.20)
         case .laptop: return Color(red: 0.25, green: 0.55, blue: 1.0)
-        case .tvSpeaker: return Color(red: 1.0, green: 0.72, blue: 0.18)
+        case .tvAudio: return Color(red: 1.0, green: 0.72, blue: 0.18)
         case .routerOther: return Color(red: 0.2, green: 0.85, blue: 0.78)
         }
     }

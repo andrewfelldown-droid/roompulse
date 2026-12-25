@@ -119,7 +119,7 @@ final class ModMenuSettings: ObservableObject {
         switch category {
         case .phone: return showPhones
         case .laptop: return showLaptops
-        case .tvSpeaker: return showTVsSpeakers
+        case .tvAudio: return showTVsSpeakers
         case .routerOther: return showRoutersOther
         }
     }
@@ -128,7 +128,7 @@ final class ModMenuSettings: ObservableObject {
         switch category {
         case .phone: showPhones.toggle()
         case .laptop: showLaptops.toggle()
-        case .tvSpeaker: showTVsSpeakers.toggle()
+        case .tvAudio: showTVsSpeakers.toggle()
         case .routerOther: showRoutersOther.toggle()
         }
     }
