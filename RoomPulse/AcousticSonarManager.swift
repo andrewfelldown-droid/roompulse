@@ -157,6 +157,7 @@ final class AcousticSonarManager: ObservableObject {
     }
 
     private func fireChirp() {
+        guard !AppAudio.muted else { return }
         guard running, let buf = chirpBuffer else { return }
         lock.lock()
         chirpMark = writeCount

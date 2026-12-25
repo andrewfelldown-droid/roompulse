@@ -570,8 +570,8 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
             }
             marker.position = item.position
             marker.isEnabled = true
-            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice || item.isLocked)
-            let phoneScale: Float = (item.isPhoneDevice || item.isLocked) ? 1.85 : 1.0
+            applyBLEMarkerStyle(marker, kind: item.kind, highlighted: item.highlighted, isPhone: item.isPhoneDevice)
+            let phoneScale: Float = item.isPhoneDevice ? 1.85 : (item.isLocked ? 1.25 : 1.0)
             let highlightScale: Float = item.highlighted ? 1.18 : 1.0
             marker.scale = SIMD3<Float>(repeating: phoneScale * highlightScale)
         }

@@ -27,6 +27,25 @@ struct BLEDevicesView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .background(Color.black.opacity(0.85))
+                HStack {
+                    Button(copied ? "Copied!" : "Copy BLE Log") {
+                        UIPasteboard.general.string = logText()
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                            copied = false
+                        }
+                    }
+                    .font(.system(size: 12, weight: .black, design: .monospaced))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(cyan.opacity(0.9))
+                    .foregroundColor(.black)
+                    .clipShape(Capsule())
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+                .background(Color.black.opacity(0.85))
                 List {
                     if devices.isEmpty {
                         Text("No BLE devices in the current filter.")
@@ -43,7 +62,7 @@ struct BLEDevicesView: View {
                                             VStack(alignment: .leading, spacing: 3) {
                                                 Text(nameFor(device))
                                                     .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                                    .foregroundColor(device.isPhoneDevice || lockedID == "ble-" + device.id.uuidString ? phoneRed : .white)
+                                                    .foregroundColor(device.isPhoneDevice ? phoneRed : .white)
                                                     .lineLimit(1)
                                                 HStack(spacing: 6) {
                                                     categoryMenu(for: device)

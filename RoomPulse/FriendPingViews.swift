@@ -40,7 +40,13 @@ final class FriendPingSound {
         }
     }
 
+    func stop() {
+        player.stop()
+        if engine.isRunning { engine.pause() }
+    }
+
     func chime() {
+        guard !AppAudio.muted else { return }
         setup()
         guard ready, let buffer = buffer else { return }
         if !engine.isRunning { try? engine.start(); player.play() }

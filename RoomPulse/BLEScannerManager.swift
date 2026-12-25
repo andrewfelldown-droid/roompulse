@@ -107,6 +107,10 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
     private let staleAfter: TimeInterval = 12
     private var categoryOverrides: [UUID: DeviceCategory] = [:]
     private let overrideDefaultsKey = "roompulse.bleCategoryOverride"
+    private var lastPublishAt = Date.distantPast
+    private var publishScheduled = false
+    private let publishInterval: TimeInterval = 0.4
+    var rssiNoiseFloor: Float = -85
     static let roomPulseService = CBUUID(string: "7A4E91B0-4F12-4C8A-9E31-5D82A4F0B1C3")
 
     override init() {
@@ -168,7 +172,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
                         rssi RSSI: NSNumber) {
         let rssi = RSSI.floatValue
         // 127 means RSSI unavailable.
-        guard rssi < 0, rssi > -110 else { return }
+        guard rssi < 0, rssi >= -85 else { return }
 
         let id = peripheral.identifier
         let now = Date()
@@ -285,7 +289,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             recordMappingSample(&d, rssi: rssi)
             store[id] = d
         }
-        publish()
+        publishThrottled()
     }
 
     /// Records a walk sample only after the camera has moved far enough, then
@@ -333,7 +337,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             recordMappingSample(&updated, rssi: updated.smoothedRSSI)
             store[id] = updated
         }
-        publish()
+        publishThrottled()
     }
 
     private static func baselineSpread(_ positions: [SIMD3<Float>]) -> Float {
@@ -401,13 +405,33 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         let routerHints = ["eero", "orbi", "unifi", "netgear", "asus", "linksys", "tp-link", "tplink", "starlink", "router", "gateway"]
         if containsAny(lowered, laptopHints) || device.manufacturerID == 0x0006 { return .laptop }
         if containsAny(lowered, routerHints) { return .routerOther }
+        if device.manufacturerID == 0x0075 && !isSamsungPhone(device) {
+            return isStationary(device) ? .tvAudio : .routerOther
+        }
         if score >= 2 { return .phone }
         return .routerOther
     }
 
+    static func isSamsungPhone(_ device: Device) -> Bool {
+        let lowered = (device.name ?? "").lowercased()
+        let phoneNames = ["galaxy", "sm-", "phone", "note", "fold", "flip", "ultra"]
+        if containsAny(lowered, phoneNames) { return true }
+        let hasPhoneService = device.isFastPair
+            || device.serviceUUIDs.contains(where: { $0.uppercased().contains("FE2C") || $0.uppercased().contains("FEF3") })
+        let subtype = device.manufacturerBytes.count >= 3 ? device.manufacturerBytes[2] : 0
+        let tvSubtype = subtype == 0x42 || subtype == 0x09
+        return hasPhoneService && !tvSubtype && !isTVAudioDisqualified(device)
+    }
+
+    static func isStationary(_ device: Device) -> Bool {
+        let finite = device.rssiWindow.filter { $0.isFinite }
+        guard finite.count >= 4, let mn = finite.min(), let mx = finite.max() else { return true }
+        return (mx - mn) < 5
+    }
+
     static func isTVAudioDisqualified(_ device: Device) -> Bool {
         let lowered = (device.name ?? "").lowercased()
-        let tvHints = ["[tv]", "tv", "qled", "oled", "uhd", "crystal", "frame", "soundbar", "roku", "sonos", "apple tv", "firetv", "fire tv", "chromecast", "bravia", "vizio", "lg webos", "homepod", "echo", "bose", "jbl", "airpods", "airpod", "beats"]
+        let tvHints = ["[tv]", "tv", "qled", "oled", "uhd", "crystal", "frame", "soundbar", "roku", "sonos", "apple tv", "firetv", "fire tv", "chromecast", "bravia", "vizio", "lg webos", "homepod", "echo", "bose", "jbl", "airpods", "airpod", "beats", "headphones"]
         if containsAny(lowered, tvHints) { return true }
         if device.manufacturerID == 0x0075, device.manufacturerBytes.count >= 3 {
             let subtype = device.manufacturerBytes[2]
@@ -441,12 +465,9 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         if hasAndroidService || device.isFastPair || device.manufacturerID == 0x00E0 {
             score += 2
             triggers.append("Android BLE")
-        } else if device.manufacturerID == 0x0075 {
-            let subtype = device.manufacturerBytes.count >= 3 ? device.manufacturerBytes[2] : 0
-            if subtype != 0x42 && subtype != 0x09 {
-                score += 2
-                triggers.append("Samsung Mobile")
-            }
+        } else if device.manufacturerID == 0x0075 && isSamsungPhone(device) {
+            score += 2
+            triggers.append("Samsung Mobile")
         }
 
         let phoneHints = ["iphone", "galaxy", "pixel", "oneplus", "xiaomi", "redmi", "motorola", "nothing", "android", "'s phone"]
@@ -560,7 +581,7 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             device.categoryOverride = category
             Self.applyCategory(&device)
             store[id] = device
-            publish()
+            publish(force: true)
         }
     }
 
@@ -640,14 +661,37 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
         let cutoff = Date().addingTimeInterval(-staleAfter)
         let before = store.count
         store = store.filter { $0.value.lastSeen > cutoff }
-        if store.count != before { publish() }
+        if store.count != before { publish(force: true) }
     }
 
-    private func publish() {
-        devices = store.values.sorted {
-            if $0.isFriend != $1.isFriend { return $0.isFriend }
-            return $0.smoothedRSSI > $1.smoothedRSSI
+    private func publishThrottled() {
+        let now = Date()
+        if now.timeIntervalSince(lastPublishAt) >= publishInterval {
+            publish(force: true)
+            return
         }
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        let delay = max(0.05, publishInterval - now.timeIntervalSince(lastPublishAt))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            self.publishScheduled = false
+            self.publish(force: true)
+        }
+    }
+
+    private func publish(force: Bool = false) {
+        if !force {
+            publishThrottled()
+            return
+        }
+        lastPublishAt = Date()
+        devices = store.values
+            .filter { $0.smoothedRSSI >= rssiNoiseFloor || $0.isFriend }
+            .sorted {
+                if $0.isFriend != $1.isFriend { return $0.isFriend }
+                return $0.smoothedRSSI > $1.smoothedRSSI
+            }
         friendCount = store.values.filter { $0.isFriend }.count
     }
 

@@ -49,7 +49,8 @@ final class AppModel: ObservableObject {
     @Published var lockedTargetID: String? = nil
     @Published var lockedDeviceID: UUID? = nil
     @Published var lockedWalkHint: String? = nil
-    @Published var pingSoundEnabled: Bool = false
+    var soundEnabled: Bool { settings.soundEnabled }
+    var pingSoundEnabled: Bool { settings.soundEnabled }
     @Published var lockTrendCloser: Bool? = nil
     @Published var ignoredDeviceIDs: Set<UUID> = []
     @Published var wallArrowAngle: Double? = nil
@@ -70,6 +71,7 @@ final class AppModel: ObservableObject {
         }
         rf.attach(ar: ar)
         ignoredDeviceIDs = Self.loadIgnoredIDs()
+        AppAudio.setMuted(true)
         // Apply settings after any change has been stored (objectWillChange fires before the change).
         settingsSub = settings.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -120,6 +122,8 @@ final class AppModel: ObservableObject {
         env.setMagnetometerEnabled(s.magnetometerEnabled)
         env.setBarometerEnabled(s.barometerEnabled)
 
+        AppAudio.setMuted(!s.soundEnabled)
+
         if rf.enabled != s.rfHeatmapEnabled { rf.enabled = s.rfHeatmapEnabled }
         rf.spacingMeters = s.rfCloudSpacingMeters
 
@@ -152,11 +156,19 @@ final class AppModel: ObservableObject {
     }
 
     func visibleBLEDevices() -> [BLEScannerManager.Device] {
-        ble.visibleDevices().filter { device in
+        let filtered = ble.visibleDevices().filter { device in
             if device.id == lockedDeviceID { return true }
             if ignoredDeviceIDs.contains(device.id) { return false }
+            guard device.smoothedRSSI >= -85 || device.id == lockedDeviceID else { return false }
             return settings.isCategoryVisible(device.category)
         }
+        .sorted { $0.smoothedRSSI > $1.smoothedRSSI }
+        var top = Array(filtered.prefix(8))
+        if let lockedDeviceID, !top.contains(where: { $0.id == lockedDeviceID }),
+           let locked = filtered.first(where: { $0.id == lockedDeviceID }) {
+            top.append(locked)
+        }
+        return top
     }
 
     func isTargetVisible(_ target: SensorTarget) -> Bool {
@@ -213,9 +225,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func toggleSound() {
+        settings.soundEnabled.toggle()
+        AppAudio.setMuted(!settings.soundEnabled)
+        if !settings.soundEnabled { lastProximityPingAt = .distantPast }
+        objectWillChange.send()
+    }
+
     func togglePingSound() {
-        pingSoundEnabled.toggle()
-        if !pingSoundEnabled { lastProximityPingAt = .distantPast }
+        toggleSound()
     }
 
     func refreshOverlays() {
@@ -258,10 +276,17 @@ final class AppModel: ObservableObject {
                 visibleAR.append(t)
                 continue
             }
-            let strongEnough = (t.rssi ?? -120) >= -90
+            let strongEnough = (t.rssi ?? -120) >= -85
             if t.isMapped && strongEnough {
                 visibleAR.append(t)
             }
+        }
+        if lockedDeviceID == nil {
+            let uwb = visibleAR.filter { $0.isUWB }
+            let bleTop = visibleAR.filter { !$0.isUWB }
+                .sorted { ($0.rssi ?? -120) > ($1.rssi ?? -120) }
+                .prefix(8)
+            visibleAR = uwb + Array(bleTop)
         }
 
         updateLockTrend()
@@ -314,7 +339,7 @@ final class AppModel: ObservableObject {
             let aimed = aimedID == t.id
             let highlighted = aimed || locked
             if t.kind != .uwb {
-                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend || locked, isLocked: locked))
+                bleMarkers.append(BLEMarkerSnapshot(id: t.id, position: world, kind: t.kind, highlighted: highlighted, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, isLocked: locked))
             }
             let showsFull = highlighted
             let showsCompact = !showsFull && compactIDs.contains(t.id)
@@ -327,7 +352,7 @@ final class AppModel: ObservableObject {
                 text += " · " + String(format: "%.1fm", t.distance)
             }
             if proj.behind { text += " ◂ BEHIND" }
-            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend || locked, showsLabel: showsFull || showsCompact || t.isUWB, compactLabel: showsCompact, isLocked: locked))
+            newReticles.append(ReticleItem(id: t.id, kind: t.kind, text: text, point: pt, behind: proj.behind, distance: t.distance, highlighted: highlighted, rssi: t.rssi, isPhoneDevice: t.isPhoneDevice || t.kind == .friend, showsLabel: showsFull || showsCompact || t.isUWB, compactLabel: showsCompact, isLocked: locked))
         }
 
         newReticles = Self.deoverlapLabels(newReticles)
@@ -393,7 +418,7 @@ final class AppModel: ObservableObject {
     }
 
     private func tickProximityPing(aimedID: String?) {
-        guard pingSoundEnabled, bleOn else { return }
+        guard soundEnabled, !AppAudio.muted, bleOn else { return }
         let target: SensorTarget?
         if let lockedDeviceID {
             target = targets.first(where: { $0.id == "ble-" + lockedDeviceID.uuidString })
@@ -452,7 +477,7 @@ final class AppModel: ObservableObject {
             friendPingName = ble.lastFriendPingName
             friendPingFlashID += 1
             friendPingVisible = true
-            FriendPingSound.shared.chime()
+            if soundEnabled { FriendPingSound.shared.chime() }
             let id = friendPingFlashID
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
                 guard let self = self, self.friendPingFlashID == id else { return }
@@ -644,7 +669,7 @@ struct ContentView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 VStack(alignment: .leading, spacing: 8) {
                     if radarOpen {
-                        HeartbeatSensorView(blips: model.blips, soundEnabled: true, expanded: $heartbeatExpanded,
+                        HeartbeatSensorView(blips: model.blips, soundEnabled: model.soundEnabled, expanded: $heartbeatExpanded,
                                             maxRangeMeters: model.settings.radarMaxRangeM,
                                             sweepSpeed: model.settings.radarSweepSpeed)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -681,6 +706,9 @@ struct ContentView: View {
                     }
                     ToggleChip(title: "BLE Scan", isOn: model.settings.bleScanEnabled) {
                         model.settings.bleScanEnabled.toggle()
+                    }
+                    ToggleChip(title: model.soundEnabled ? "Sound ON" : "Sound Muted", isOn: model.soundEnabled) {
+                        model.toggleSound()
                     }
                     ToggleChip(title: model.settings.bleFilter.chipTitle, isOn: model.settings.bleFilter != .all) {
                         model.settings.bleFilter = model.settings.bleFilter.next()
@@ -813,19 +841,19 @@ struct ContentView: View {
 
     private var pingSoundButton: some View {
         Button {
-            model.togglePingSound()
+            model.toggleSound()
         } label: {
-            Image(systemName: model.pingSoundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+            Image(systemName: model.soundEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
                 .font(.system(size: 12, weight: .black))
                 .padding(.horizontal, 8)
                 .padding(.vertical, 8)
-                .background(model.pingSoundEnabled ? Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.9) : Color.white.opacity(0.12))
-                .foregroundColor(model.pingSoundEnabled ? .white : .white.opacity(0.85))
+                .background(model.soundEnabled ? Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.9) : Color.white.opacity(0.12))
+                .foregroundColor(model.soundEnabled ? .white : .white.opacity(0.85))
                 .clipShape(Capsule())
                 .overlay(Capsule().stroke(Color.white.opacity(0.3), lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(model.pingSoundEnabled ? "Mute proximity ping" : "Enable proximity ping")
+        .accessibilityLabel(model.soundEnabled ? "Mute sound" : "Enable sound")
     }
 
     private var lockedTargetPill: some View {
@@ -871,6 +899,21 @@ struct ContentView: View {
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
+            if let lockedDeviceID = model.lockedDeviceID {
+                Button {
+                    model.ignoreDevice(lockedDeviceID)
+                } label: {
+                    Image(systemName: "eye.slash")
+                        .font(.system(size: 12, weight: .black))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.16))
+                        .foregroundColor(.white)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Ignore locked device")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -1074,19 +1117,19 @@ struct ReticleView: View {
     @State private var pulse = false
 
     private var color: Color {
-        if item.isPhoneDevice || item.isLocked || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
+        if item.isPhoneDevice || item.kind == .friend { return Color(red: 1.0, green: 0.133, blue: 0.20) }
         switch item.kind {
         case .uwb: return Color(red: 1.0, green: 0.75, blue: 0.15)
         case .appleBLE, .ble, .friend: return Color(red: 0.25, green: 0.75, blue: 0.7).opacity(0.75)
         }
     }
 
-    private var phoneBoost: CGFloat { (item.isPhoneDevice || item.isLocked || item.kind == .friend) ? 1.28 : 1.0 }
+    private var phoneBoost: CGFloat { (item.isPhoneDevice || item.kind == .friend) ? 1.28 : 1.0 }
 
     var body: some View {
         VStack(spacing: 4) {
             ZStack {
-                if item.isPhoneDevice || item.isLocked || item.kind == .friend {
+                if item.isPhoneDevice || item.kind == .friend {
                     Circle()
                         .stroke(color.opacity(0.45), lineWidth: 3)
                         .frame(width: 92, height: 92)
