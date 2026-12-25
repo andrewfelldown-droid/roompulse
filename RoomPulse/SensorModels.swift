@@ -40,6 +40,11 @@ struct SensorTarget: Identifiable, Equatable {
     var isMapped: Bool = false
     var category: DeviceCategory = .routerOther
     var bleID: UUID? = nil
+    var rssiDelta: Float = 0
+    var rssiJitter: Float = 0
+    var isTriggered: Bool = false
+    var triggerLevel: Float = 0
+    var isTripwireAnchor: Bool = false
 
     var isUWB: Bool { kind == .uwb }
 }

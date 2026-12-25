@@ -136,6 +136,9 @@ struct ModMenuView: View {
                           value: $settings.bleSmoothing, range: 0.05...0.90)
             ModSliderRowD(title: "Path-Loss Exponent (distance scale)", valueText: String(format: "n = %.1f", settings.blePathLossExponent),
                           value: $settings.blePathLossExponent, range: 1.6...4.0)
+            ModSliderRowD(title: "Trigger Sensitivity", valueText: String(format: "%.1f dBm", settings.bleTriggerThresholdDBm),
+                          value: $settings.bleTriggerThresholdDBm, range: 2.0...10.0)
+            ModToggleRow(title: "Tripwire Mode", isOn: $settings.bleTripwireEnabled)
         }
     }
 

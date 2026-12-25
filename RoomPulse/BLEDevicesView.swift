@@ -112,7 +112,7 @@ struct BLEDevicesView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(nameFor(device))
                                 .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundColor(device.isPhoneDevice ? phoneRed : .white)
+                                .foregroundColor(device.isTriggered || device.isPhoneDevice ? phoneRed : .white)
                                 .lineLimit(1)
                             HStack(spacing: 6) {
                                 categoryMenu(for: device)
@@ -223,7 +223,7 @@ struct BLEDevicesView: View {
 
     private func subtitle(for device: BLEScannerManager.Device) -> String {
         let dist = BLEScannerManager.estimateDistance(rssi: device.smoothedRSSI, txPower: device.txPower)
-        return String(format: "%.2fm  ·  %.0f dBm", dist, device.smoothedRSSI)
+        return String(format: "%.2fm  ·  %.0f dBm  ·  Δ%+.1f", dist, device.smoothedRSSI, device.rssiDelta)
     }
 
     private func badgeColor(_ category: DeviceCategory) -> Color {
