@@ -16,6 +16,7 @@ struct ModMenuView: View {
                     bleSection
                     beaconSection
                     uwbSection
+                    finderSection
                     sonarSection
                     magSection
                     baroSection
@@ -156,6 +157,16 @@ struct ModMenuView: View {
     private var uwbSection: some View {
         ModSection(icon: "scope", title: "UWB 3D LOCK") {
             ModToggleRow(title: "UWB Lock", isOn: $settings.uwbEnabled)
+        }
+    }
+
+    private var finderSection: some View {
+        ModSection(icon: "iphone.radiowaves.left.and.right", title: "PHONE FINDER") {
+            ModToggleRow(title: "Be Found", isOn: $settings.beFoundEnabled)
+            ModSliderRow(title: "Fog Density", valueText: String(format: "%.0f%%", settings.fogDensity * 100),
+                         value: $settings.fogDensity, range: 0.12...1.0)
+            ModSliderRow(title: "Fog Color", valueText: String(format: "%.0f°", settings.fogHue * 360),
+                         value: $settings.fogHue, range: 0.0...1.0)
         }
     }
 

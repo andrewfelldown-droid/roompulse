@@ -1183,6 +1183,16 @@ final class BLEScannerManager: NSObject, ObservableObject, CBCentralManagerDeleg
             .map { $0 }
     }
 
+    /// Build 8: longer candidate list so PHONE FINDER can pick the actual lost phone.
+    func finderCandidatePhones(limit: Int = 12) -> [Device] {
+        let cap = min(max(limit, 1), 16)
+        return devices
+            .filter { isPhoneFinderCandidate($0) }
+            .sorted { $0.smoothedRSSI > $1.smoothedRSSI }
+            .prefix(cap)
+            .map { $0 }
+    }
+
     func tripwireAnchors() -> [Device] {
         devices.filter { $0.isTripwireAnchor || $0.isStationaryMuted }
             .sorted { $0.smoothedRSSI > $1.smoothedRSSI }

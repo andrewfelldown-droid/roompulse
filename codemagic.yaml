@@ -14,7 +14,7 @@ workflows:
           xcodegen generate
       - name: Verify Info.plist privacy keys
         script: |
-          grep -q NSMotionUsageDescription RoomPulse/Info.plist && grep -q NSCameraUsageDescription RoomPulse/Info.plist
+          grep -q NSMotionUsageDescription RoomPulse/Info.plist && grep -q NSCameraUsageDescription RoomPulse/Info.plist && grep -q NSNearbyInteractionUsageDescription RoomPulse/Info.plist && grep -q NSLocalNetworkUsageDescription RoomPulse/Info.plist && grep -q NSBonjourServices RoomPulse/Info.plist && grep -q NSBluetoothAlwaysUsageDescription RoomPulse/Info.plist && grep -q NSBluetoothPeripheralUsageDescription RoomPulse/Info.plist && grep -q _roompulse-uwb._tcp RoomPulse/Info.plist
       - name: Build unsigned iOS app
         script: |
           xcodebuild \

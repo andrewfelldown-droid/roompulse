@@ -30,6 +30,7 @@ final class AppModel: ObservableObject {
     let env = EnvironmentSensorManager()
     let fusion = SensorFusionManager()
     let rf = RFHeatmapManager()
+    let finder = PhoneFinderManager()
     /// Round 4: single source of truth for all toggles and sliders.
     let settings = ModMenuSettings()
     private var settingsSub: AnyCancellable?
@@ -78,6 +79,10 @@ final class AppModel: ObservableObject {
             self.uwb.cameraTransform = t
         }
         rf.attach(ar: ar)
+        uwb.onFinderPing = { [weak self] in
+            self?.finder.handleIncomingFinderPing()
+            self?.objectWillChange.send()
+        }
         ignoredDeviceIDs = Self.loadIgnoredIDs()
         AppAudio.setMuted(true)
         // Apply settings after any change has been stored (objectWillChange fires before the change).
@@ -116,10 +121,14 @@ final class AppModel: ObservableObject {
         if beacon.txEnabled != s.beaconTxEnabled { beacon.txEnabled = s.beaconTxEnabled }
         beacon.pingBurstCount = s.pingBurstCount
 
-        if uwb.enabled != s.uwbEnabled {
-            uwb.enabled = s.uwbEnabled
-        } else if started && s.uwbEnabled {
+        let uwbWanted = s.uwbEnabled || s.beFoundEnabled
+        if uwb.enabled != uwbWanted {
+            uwb.enabled = uwbWanted
+        } else if started && uwbWanted {
             uwb.start()
+        }
+        if uwb.beFoundEnabled != s.beFoundEnabled {
+            uwb.setBeFound(s.beFoundEnabled)
         }
 
         sonar.chirpGain = s.sonarChirpGain
@@ -152,7 +161,8 @@ final class AppModel: ObservableObject {
         uwb.attach(arSession: ar.arView.session)
         ble.start()
         triggerHaptic.prepare()
-        if settings.uwbEnabled { uwb.start() }
+        if settings.uwbEnabled || settings.beFoundEnabled { uwb.start() }
+        uwb.setBeFound(settings.beFoundEnabled)
         if settings.beaconTxEnabled { beacon.start() }
         if settings.sonarEnabled { sonar.start() }
         env.start()
@@ -302,6 +312,8 @@ final class AppModel: ObservableObject {
         lockDevice(nil)
         ble.rescan()
         ar.syncBLEMarkers([])
+        finder.clear()
+        ar.clearPixelFog()
         objectWillChange.send()
     }
 
@@ -348,6 +360,7 @@ final class AppModel: ObservableObject {
             }
         }
         ar.tickMovementGhosts()
+        tickPhoneFinder()
         let ts = hudTargets()
         targets = ts
         let cam = ar.cameraTransform
@@ -641,6 +654,48 @@ final class AppModel: ObservableObject {
         objectWillChange.send()
     }
 
+    func selectFinderUWB(_ peerID: String) {
+        finder.select(.uwb(peerID))
+        lockedTargetID = "uwb-" + peerID
+        objectWillChange.send()
+    }
+
+    func selectFinderBLE(_ id: UUID) {
+        lockDevice(id)
+        finder.select(.ble(id))
+        objectWillChange.send()
+    }
+
+    func pingLostPhone() {
+        finder.ping(uwb: uwb)
+        sendPing()
+        objectWillChange.send()
+    }
+
+    func finderCandidates() -> [BLEScannerManager.Device] {
+        ble.finderCandidatePhones(limit: 12).filter { device in
+            device.id == lockedDeviceID || !ignoredDeviceIDs.contains(device.id)
+        }
+    }
+
+    /// Phone Finder estimate + pixel fog. Does not change BLE marker lock rules.
+    private func tickPhoneFinder() {
+        finder.tick(ble: ble,
+                    uwb: uwb,
+                    roomPoints: ar.scannedRoomSamplePoints(),
+                    camera: ar.cameraTransform,
+                    pathLossExponent: Float(settings.blePathLossExponent))
+        if let estimate = finder.estimate {
+            ar.updatePixelFog(position: estimate.worldPosition,
+                              uncertainty: estimate.uncertaintyMeters,
+                              density: settings.fogDensity,
+                              hue: settings.fogHue,
+                              uwbLocked: estimate.uwbLocked)
+        } else {
+            ar.clearPixelFog()
+        }
+    }
+
     private func fireTriggerHaptic() {
         let now = Date()
         guard now.timeIntervalSince(lastHapticAt) >= 0.85 else { return }
@@ -695,6 +750,7 @@ struct ContentView: View {
     @State private var toolsOpen = false
     @State private var tripwireOpen = false
     @State private var phonesOpen = false
+    @State private var finderOpen = false
     @State private var baroRadarOpen = false
     @State private var motionHeartbeatExpanded = false
     private let refresh = Timer.publish(every: 1.0 / 15.0, on: .main, in: .common).autoconnect()
@@ -720,6 +776,20 @@ struct ContentView: View {
                     .id(model.friendPingFlashID)
                     .ignoresSafeArea()
             }
+
+            if model.finder.beFoundVisible {
+                PhoneFinderFlashView()
+                    .id(model.finder.beFoundFlashID)
+                    .ignoresSafeArea()
+            }
+
+            PhoneFinderHUDOverlay(
+                estimate: model.finder.estimate,
+                projected: finderProjectedPoint()?.point,
+                behind: finderProjectedPoint()?.behind ?? false,
+                viewSize: model.ar.arView.bounds.size
+            )
+            .ignoresSafeArea()
 
             VStack(spacing: 8) {
                 topBar
@@ -853,6 +923,13 @@ struct ContentView: View {
                     }
                     if phonesOpen {
                         phoneFinderPanel
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    HUDTabPill(title: "PHONE FINDER", expanded: finderOpen) {
+                        withAnimation(tabSpring) { finderOpen.toggle() }
+                    }
+                    if finderOpen {
+                        phoneFinderBuild8Panel
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
@@ -1021,6 +1098,7 @@ struct ContentView: View {
                         model.ar.clearOrbs()
                         model.rf.clearClouds()
                         model.ar.clearMovementGhosts()
+                        model.ar.clearPixelFog()
                         model.rescanBLE()
                     }
                 }
@@ -1399,6 +1477,170 @@ struct ContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color(red: 1.0, green: 0.13, blue: 0.20).opacity(0.45), lineWidth: 1))
     }
 
+    private var phoneFinderBuild8Panel: some View {
+        let phones = model.finderCandidates()
+        let gold = Color(red: 1.0, green: 0.82, blue: 0.18)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("PHONE FINDER")
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .foregroundColor(gold)
+                Text(model.finder.statusText)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 8) {
+                ToggleChip(title: model.settings.beFoundEnabled ? "Be Found: ON" : "Be Found", isOn: model.settings.beFoundEnabled) {
+                    model.settings.beFoundEnabled.toggle()
+                }
+                Button {
+                    model.pingLostPhone()
+                } label: {
+                    Text("PING")
+                        .font(.system(size: 12, weight: .black, design: .monospaced))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(gold.opacity(0.95))
+                        .foregroundColor(.black)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                if model.finder.selected != nil {
+                    Button {
+                        model.finder.clear()
+                        model.ar.clearPixelFog()
+                        model.objectWillChange.send()
+                    } label: {
+                        Text("Clear")
+                            .font(.system(size: 10, weight: .black, design: .monospaced))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.14))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            if let estimate = model.finder.estimate {
+                Text(String(format: "%@ · %.2fm · ±%.2fm · %@", estimate.source, estimate.distanceMeters, estimate.uncertaintyMeters, estimate.label))
+                    .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(2)
+            }
+            Text("Same Wi-Fi · RoomPulse peers")
+                .font(.system(size: 9, weight: .black, design: .monospaced))
+                .foregroundColor(.white.opacity(0.65))
+            if model.uwb.locks.isEmpty && model.uwb.connectedPeers.isEmpty {
+                Text(model.uwb.statusText)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.7))
+            } else {
+                ForEach(model.uwb.locks) { lock in
+                    Button {
+                        model.selectFinderUWB(lock.id)
+                    } label: {
+                        HStack {
+                            Text(lock.peerName)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(gold)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(lock.distance.map { String(format: "%.2fm UWB", $0) } ?? "linking")
+                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                ForEach(model.uwb.connectedPeers.filter { peer in
+                    !model.uwb.locks.contains(where: { $0.id == peer || $0.peerName == peer })
+                }, id: \.self) { peer in
+                    Button {
+                        model.selectFinderUWB(peer)
+                    } label: {
+                        HStack {
+                            Text(peer)
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(gold)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("linking")
+                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text("BLE phones · walk to tighten the grid")
+                .font(.system(size: 9, weight: .black, design: .monospaced))
+                .foregroundColor(.white.opacity(0.65))
+            if phones.isEmpty {
+                Text("Listening for nearby phones…")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.7))
+            } else {
+                ForEach(phones) { device in
+                    Button {
+                        model.selectFinderBLE(device.id)
+                    } label: {
+                        HStack {
+                            Text(model.ble.displayName(for: device))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundColor(Color(red: 1.0, green: 0.35, blue: 0.45))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(String(format: "%.0f dBm", device.smoothedRSSI))
+                                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            HStack(spacing: 8) {
+                Text("DENS")
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                Slider(value: Binding(
+                    get: { Double(model.settings.fogDensity) },
+                    set: { model.settings.fogDensity = Float(min(max($0, 0.12), 1.0)) }
+                ), in: 0.12...1.0)
+                .tint(gold)
+                Text(String(format: "%.0f%%", model.settings.fogDensity * 100))
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundColor(gold)
+                    .frame(width: 36, alignment: .trailing)
+            }
+            HStack(spacing: 8) {
+                Text("COLOR")
+                    .font(.system(size: 9, weight: .black, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.75))
+                Slider(value: Binding(
+                    get: { Double(model.settings.fogHue) },
+                    set: { model.settings.fogHue = Float(min(max($0, 0), 1)) }
+                ), in: 0...1)
+                .tint(Color(hue: Double(model.settings.fogHue), saturation: 0.82, brightness: 1))
+                Circle()
+                    .fill(Color(hue: Double(model.settings.fogHue), saturation: 0.82, brightness: 1))
+                    .frame(width: 12, height: 12)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(gold.opacity(0.5), lineWidth: 1))
+    }
+
+    private func finderProjectedPoint() -> (point: CGPoint, behind: Bool)? {
+        guard let world = model.finder.estimate?.worldPosition else { return nil }
+        return model.ar.project(world)
+    }
+
     private var tripwirePanel: some View {
         let armed = model.settings.bleTripwireEnabled
         let tripped = armed && model.ble.devices.contains(where: { $0.isTripwireAnchor && $0.isTriggered })
@@ -1491,6 +1733,7 @@ struct ContentView: View {
             line("MESH", model.ar.meshModeText + " · \(model.ar.persistedMeshCount) chunks")
             line("BLE", "\(model.settings.bleSpamTitle) · \(model.ble.bluetoothStateText) · \(model.ble.packetRate) pkt/s · \(model.targets.count) live")
             line("UWB", model.uwb.statusText)
+            line("FINDER", model.finder.statusText)
             line("TARGETS", "\(ts.count)")
             if let n = nearest {
                 line("NEAREST", "\(n.kind.rawValue) " + String(format: "%.2fm", n.distance))
