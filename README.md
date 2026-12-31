@@ -105,4 +105,20 @@ open RoomPulse.xcodeproj
 - **Build 5 after-images kept**: BARO HB still compares live `sceneDepth` against a throttled static-room baseline, with **Re-Lock Baseline** and the honest live `Pa` readout.
 - **Build 6 BLE toggle kept**: the one-tap **BLE: CLEAN** / **BLE: ALL** pill stays on the main HUD and in TOOLS / MODS. Marker meshes and materials are cached so raw BLE spam does not rebuild boxes every HUD tick.
 
+## Build 8
+
+- **PHONE FINDER tab**: collapsible HUD tab to pick the target phone. Existing PHONES / BLE CLEAN / ALL / UWB Lock / rainbow LiDAR wireframe / see-through-walls / movement after-images stay as they were.
+- **Same-Wi-Fi pairing**: when the lost phone also runs RoomPulse, Bonjour / MultipeerConnectivity (`_roompulse-uwb`) discovers it, exchanges Nearby Interaction tokens, and runs an `NISession` with camera assistance on the shared ARSession for UWB distance, direction, and world position.
+- **Be Found**: the lost phone turns on **Be Found**, keeps advertising, and chirps + flashes (screen + torch) when the finder taps **PING**.
+- **No app on the lost phone**: BLE RSSI samples tagged with ARKit camera positions update a probability grid over the scanned room. Walking tightens the posterior.
+- **Pixel fog**: a soft glowing voxel cloud anchored in world space at the estimate. Size equals uncertainty and shrinks to a tight bright cluster when UWB locks. Low opacity, visible through walls, gentle pulse. Distance readout, off-screen edge arrow, density and color sliders.
+- People-through-walls (BARO HB LiDAR after-images) is unchanged.
+
+### Test Phone Finder with two iPhones
+
+1. Install Build 8 on two iPhone 17 Pros. Put both on the same Wi-Fi. Allow Camera, Bluetooth, Local Network, and Nearby Interaction.
+2. **UWB path**: on the lost phone open RoomPulse, open **PHONE FINDER**, turn **Be Found** on, and leave the phone in a couch or another room. On the finder, open **PHONE FINDER**, wait for the peer name, tap it. Sweep the finder phone slowly so camera assistance can converge. Pixel fog should collapse onto the lost phone and stay visible through walls. Tap **PING**: the lost phone chirps and flashes.
+3. **BLE path**: turn RoomPulse off on the lost phone (or use a phone without the app). On the finder, pick that phone in **PHONE FINDER**, then walk a few meters around the room. The fog starts wide and tightens as RSSI samples from new camera poses arrive. The distance pill and edge arrow track the estimate when it is off screen.
+4. Confirm the rainbow LiDAR wireframe, X-Ray markers, BLE CLEAN/ALL, BARO HB after-images, and collapsible tabs still behave as in Build 7.
+
 - Bundle ID: `com.drewfelldown.roompulse` · iOS 17.0+ · Swift 5.9.

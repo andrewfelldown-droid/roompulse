@@ -37,15 +37,15 @@
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<false/>
 	<key>NSCameraUsageDescription</key>
-	<string>RoomPulse uses the camera to show your room in AR and to place LiDAR scans and through-wall markers.</string>
+	<string>RoomPulse uses the camera to show your room in AR, to place LiDAR scans and through-wall markers, and to assist Ultra Wideband Phone Finder ranging.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>RoomPulse passively scans nearby Bluetooth devices to estimate where phones and other devices are.</string>
+	<string>RoomPulse passively scans nearby Bluetooth devices to estimate where phones and other devices are, including a lost phone on a probability grid.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>RoomPulse uses Bluetooth to broadcast a friend beacon and to scan nearby devices.</string>
 	<key>NSNearbyInteractionUsageDescription</key>
-	<string>RoomPulse uses Ultra Wideband to precisely locate another iPhone running RoomPulse.</string>
+	<string>RoomPulse uses Ultra Wideband to precisely locate another iPhone running RoomPulse, including Phone Finder distance, direction, and world position.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>RoomPulse uses the local network to find another iPhone running RoomPulse nearby.</string>
+	<string>RoomPulse uses the local network to find another iPhone running RoomPulse nearby so Phone Finder can pair over the same Wi-Fi.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_roompulse-uwb._tcp</string>

@@ -45,6 +45,9 @@ final class ModMenuSettings: ObservableObject {
         static let bleTriggerThresholdDBm: Double = 4.8
         static let bleTripwireEnabled = false
         static let bleSpamAll = false
+        static let beFoundEnabled = false
+        static let fogDensity: Float = 0.55
+        static let fogHue: Float = 0.52
     }
 
     private enum K {
@@ -123,6 +126,10 @@ final class ModMenuSettings: ObservableObject {
     @Published var bleTripwireEnabled: Bool = D.bleTripwireEnabled { didSet { saveBool(bleTripwireEnabled, "bleTripwireEnabled") } }
     /// false = CLEAN high-confidence static markers. true = ALL live BLE pings.
     @Published var bleSpamAll: Bool = D.bleSpamAll { didSet { saveBool(bleSpamAll, "bleSpamAll") } }
+    /// Lost-phone mode: advertise on the local network so a finder can pair and ping.
+    @Published var beFoundEnabled: Bool = D.beFoundEnabled { didSet { saveBool(beFoundEnabled, "beFoundEnabled") } }
+    @Published var fogDensity: Float = D.fogDensity { didSet { saveFloat(fogDensity, "fogDensity") } }
+    @Published var fogHue: Float = D.fogHue { didSet { saveFloat(fogHue, "fogHue") } }
 
     var bleSpamTitle: String { bleSpamAll ? "BLE: ALL" : "BLE: CLEAN" }
 
@@ -192,6 +199,9 @@ final class ModMenuSettings: ObservableObject {
         bleTriggerThresholdDBm = clampD(loadDouble("bleTriggerThresholdDBm", D.bleTriggerThresholdDBm), 2.0, 10.0)
         bleTripwireEnabled = loadBool("bleTripwireEnabled", D.bleTripwireEnabled)
         bleSpamAll = loadBool("bleSpamAll", D.bleSpamAll)
+        beFoundEnabled = loadBool("beFoundEnabled", D.beFoundEnabled)
+        fogDensity = clampF(loadFloat("fogDensity", D.fogDensity), 0.12, 1.0)
+        fogHue = clampF(loadFloat("fogHue", D.fogHue), 0.0, 1.0)
     }
 
     /// Restore every toggle and slider to its default and persist.
@@ -234,6 +244,9 @@ final class ModMenuSettings: ObservableObject {
         bleTriggerThresholdDBm = D.bleTriggerThresholdDBm
         bleTripwireEnabled = D.bleTripwireEnabled
         bleSpamAll = D.bleSpamAll
+        beFoundEnabled = D.beFoundEnabled
+        fogDensity = D.fogDensity
+        fogHue = D.fogHue
     }
 
     private func saveBool(_ v: Bool, _ n: String) { if !loading { ud.set(v, forKey: K.key(n)) } }

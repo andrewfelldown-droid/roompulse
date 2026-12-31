@@ -22,11 +22,16 @@ final class UWBTrackerManager: NSObject, ObservableObject {
     @Published private(set) var locks: [PeerLock] = []
     @Published private(set) var statusText: String = "Idle"
     @Published private(set) var connectedPeers: [String] = []
+    @Published private(set) var beFoundEnabled: Bool = false
     @Published var enabled: Bool = true {
         didSet { enabled ? start() : stop() }
     }
 
+    /// Fired on the lost phone when the finder sends a Ping over MultipeerConnectivity.
+    var onFinderPing: (() -> Void)?
+
     static let serviceType = "roompulse-uwb"
+    static let finderPingPayload = Data("RP-FINDER-PING-v1".utf8)
 
     private let myPeerID = MCPeerID(displayName: UWBTrackerManager.makeName())
     private var session: MCSession?
@@ -74,7 +79,7 @@ final class UWBTrackerManager: NSObject, ObservableObject {
         s.delegate = self
         session = s
 
-        let a = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: nil, serviceType: Self.serviceType)
+        let a = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: advertiserInfo(), serviceType: Self.serviceType)
         a.delegate = self
         advertiser = a
         a.startAdvertisingPeer()
@@ -103,6 +108,36 @@ final class UWBTrackerManager: NSObject, ObservableObject {
         session = nil
         publish()
         statusText = "Off"
+    }
+
+    /// Lost-phone mode: keep advertising so a finder on the same Wi-Fi can pair and ping.
+    func setBeFound(_ on: Bool) {
+        beFoundEnabled = on
+        guard started else { return }
+        advertiser?.stopAdvertisingPeer()
+        let a = MCNearbyServiceAdvertiser(peer: myPeerID, discoveryInfo: advertiserInfo(), serviceType: Self.serviceType)
+        a.delegate = self
+        advertiser = a
+        a.startAdvertisingPeer()
+        statusText = on ? "Be Found · waiting for finder" : statusText
+    }
+
+    /// Finder → lost phone. Uses the live Multipeer session after Bonjour pairing.
+    func sendFinderPing() {
+        guard let session, !session.connectedPeers.isEmpty else {
+            statusText = "Ping · no RoomPulse peer yet"
+            return
+        }
+        do {
+            try session.send(Self.finderPingPayload, toPeers: session.connectedPeers, with: .reliable)
+            statusText = "Finder ping sent"
+        } catch {
+            statusText = "Ping failed"
+        }
+    }
+
+    private func advertiserInfo() -> [String: String] {
+        ["beFound": beFoundEnabled ? "1" : "0"]
     }
 
     // MARK: - Token exchange
@@ -230,6 +265,13 @@ extension UWBTrackerManager: MCSessionDelegate {
     }
 
     func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+        if data == Self.finderPingPayload {
+            DispatchQueue.main.async {
+                self.statusText = "Finder ping from \(peerID.displayName)"
+                self.onFinderPing?()
+            }
+            return
+        }
         guard let token = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NIDiscoveryToken.self, from: data) else { return }
         DispatchQueue.main.async {
             self.startNI(with: peerID, token: token)

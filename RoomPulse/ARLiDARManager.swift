@@ -60,6 +60,19 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     private let meshAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private let bleAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
     private let baroAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    private let fogAnchor = AnchorEntity(world: SIMD3<Float>(repeating: 0))
+    /// Build 8: world-space pixel fog marking the Phone Finder estimate.
+    private var fogVoxels: [ModelEntity] = []
+    private var fogCore: ModelEntity?
+    private var fogHalo: ModelEntity?
+    private var fogEstimate: SIMD3<Float>? = nil
+    private var fogUncertainty: Float = 1.2
+    private var fogDensity: Float = 0.55
+    private var fogHue: Float = 0.52
+    private var fogUWBLocked = false
+    private var fogPulsePhase: Float = 0
+    private var lastFogTick: TimeInterval = 0
+    private let maxFogVoxels = 72
     private var movementGhosts: [MovementGhostNode] = []
     private let maxMovementGhosts = 42
     /// Live LiDAR depth-diff movement detector (BARO HB / after-image mode).
@@ -109,6 +122,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         arView.scene.addAnchor(meshAnchor)
         arView.scene.addAnchor(bleAnchor)
         arView.scene.addAnchor(baroAnchor)
+        arView.scene.addAnchor(fogAnchor)
         arView.renderOptions.insert(.disableMotionBlur)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
@@ -220,6 +234,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         cameraTransform = frame.camera.transform
         onFrame?(cameraTransform)
+        tickPixelFog(timestamp: frame.timestamp)
         if frame.timestamp - lastCenterRayTime >= 0.1 {
             lastCenterRayTime = frame.timestamp
             updateCenterRaycast()
@@ -403,7 +418,7 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
                                         relativeTo: nil)
         for h in hits {
             // Ignore our own orbs / markers.
-            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" || h.entity.name == "rp-baro" || h.entity.name == "rp-ghost" { continue }
+            if h.entity.name == "rp-orb" || h.entity.name == "rp-marker" || h.entity.name == "rp-rf" || h.entity.name == "rp-ble" || h.entity.name == "rp-mesh" || h.entity.name == "rp-baro" || h.entity.name == "rp-ghost" || h.entity.name == "rp-fog" { continue }
             let d = simd_distance(h.position, origin)
             if d > 0.1 { return (h.position, d) }
         }
@@ -660,6 +675,151 @@ final class ARLiDARManager: NSObject, ObservableObject, ARSessionDelegate {
         lastMeshRebuild.removeAll()
         meshBaselineSamples.removeAll()
         persistedMeshCount = 0
+    }
+
+    /// Sampled LiDAR vertices covering every scanned room chunk, used by the Phone Finder grid.
+    func scannedRoomSamplePoints() -> [SIMD3<Float>] {
+        var out: [SIMD3<Float>] = []
+        out.reserveCapacity(meshBaselineSamples.values.reduce(0) { $0 + $1.count })
+        for (_, points) in meshBaselineSamples {
+            out.append(contentsOf: points)
+        }
+        if out.isEmpty, let anchors = arView.session.currentFrame?.anchors {
+            for anchor in anchors {
+                guard let mesh = anchor as? ARMeshAnchor else { continue }
+                out.append(contentsOf: LiDARMeshGeometry.sampledWorldPositions(from: mesh, step: 6))
+            }
+        }
+        return out
+    }
+
+    // MARK: - Build 8 pixel fog
+
+    /// Places a soft additive voxel cloud at the Phone Finder estimate.
+    /// Size tracks uncertainty and shrinks to a tight bright cluster on UWB lock.
+    func updatePixelFog(position: SIMD3<Float>?,
+                        uncertainty: Float,
+                        density: Float,
+                        hue: Float,
+                        uwbLocked: Bool) {
+        guard let position, position.x.isFinite, position.y.isFinite, position.z.isFinite else {
+            clearPixelFog()
+            return
+        }
+        fogEstimate = position
+        fogUncertainty = min(max(uncertainty, 0.12), 4.0)
+        fogDensity = min(max(density, 0.12), 1.0)
+        fogHue = min(max(hue, 0), 1)
+        fogUWBLocked = uwbLocked
+        rebuildPixelFogIfNeeded()
+        layoutPixelFog()
+    }
+
+    func clearPixelFog() {
+        for v in fogVoxels { v.removeFromParent() }
+        fogVoxels.removeAll()
+        fogCore?.removeFromParent()
+        fogHalo?.removeFromParent()
+        fogCore = nil
+        fogHalo = nil
+        fogEstimate = nil
+    }
+
+    private func tickPixelFog(timestamp: TimeInterval) {
+        guard fogEstimate != nil else { return }
+        if lastFogTick == 0 { lastFogTick = timestamp }
+        let dt = Float(max(0, timestamp - lastFogTick))
+        lastFogTick = timestamp
+        fogPulsePhase += dt * (fogUWBLocked ? 3.4 : 2.1)
+        if fogPulsePhase > Float.pi * 2 { fogPulsePhase -= Float.pi * 2 }
+        applyPixelFogPulse()
+    }
+
+    private func rebuildPixelFogIfNeeded() {
+        let wanted = fogVoxelCount()
+        if fogVoxels.count == wanted, fogCore != nil { return }
+        for v in fogVoxels { v.removeFromParent() }
+        fogVoxels.removeAll()
+        fogCore?.removeFromParent()
+        fogHalo?.removeFromParent()
+
+        let color = fogUIColor()
+        let core = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.045),
+                               materials: [fogMaterial(color: color, alpha: 0.55)])
+        core.name = "rp-fog"
+        fogAnchor.addChild(core)
+        fogCore = core
+
+        let halo = ModelEntity(mesh: MeshResource.generateSphere(radius: 0.11),
+                               materials: [fogMaterial(color: color, alpha: 0.16)])
+        halo.name = "rp-fog"
+        fogAnchor.addChild(halo)
+        fogHalo = halo
+
+        for _ in 0..<wanted {
+            let voxel = ModelEntity(mesh: MeshResource.generateBox(size: 0.045, cornerRadius: 0.012),
+                                    materials: [fogMaterial(color: color, alpha: 0.14)])
+            voxel.name = "rp-fog"
+            fogAnchor.addChild(voxel)
+            fogVoxels.append(voxel)
+        }
+    }
+
+    private func layoutPixelFog() {
+        guard let center = fogEstimate else { return }
+        let radius = fogUWBLocked ? max(fogUncertainty, 0.12) : fogUncertainty
+        fogCore?.position = center
+        fogHalo?.position = center
+        let golden = Float.pi * (3 - sqrt(5))
+        let n = max(fogVoxels.count, 1)
+        for (i, voxel) in fogVoxels.enumerated() {
+            let t = (Float(i) + 0.5) / Float(n)
+            let y = 1 - 2 * t
+            let r = sqrt(max(0, 1 - y * y))
+            let theta = golden * Float(i)
+            // Fill the uncertainty ball; inner voxels sit closer to the estimate.
+            let shell = 0.22 + 0.78 * t
+            let offset = SIMD3<Float>(cos(theta) * r, y, sin(theta) * r) * (radius * shell)
+            voxel.position = center + offset
+            let size: Float = fogUWBLocked ? 0.028 : (0.034 + 0.028 * (1 - fogDensity))
+            voxel.scale = SIMD3<Float>(repeating: size / 0.045)
+        }
+        applyPixelFogPulse()
+    }
+
+    private func applyPixelFogPulse() {
+        let pulse = 0.86 + 0.14 * sin(fogPulsePhase)
+        let color = fogUIColor()
+        let coreAlpha: Float = (fogUWBLocked ? 0.62 : 0.38) * pulse
+        let haloAlpha: Float = (fogUWBLocked ? 0.22 : 0.12) * pulse
+        let voxelAlpha: Float = (fogUWBLocked ? 0.28 : 0.13) * pulse * (0.55 + 0.45 * fogDensity)
+        fogCore?.model?.materials = [fogMaterial(color: color, alpha: coreAlpha)]
+        fogHalo?.model?.materials = [fogMaterial(color: color, alpha: haloAlpha)]
+        let haloScale = (fogUWBLocked ? 1.15 : (1.6 + fogUncertainty * 0.55)) * pulse
+        fogHalo?.scale = SIMD3<Float>(repeating: haloScale)
+        fogCore?.scale = SIMD3<Float>(repeating: (fogUWBLocked ? 1.05 : 1.25) * pulse)
+        for voxel in fogVoxels {
+            voxel.model?.materials = [fogMaterial(color: color, alpha: voxelAlpha)]
+        }
+    }
+
+    private func fogVoxelCount() -> Int {
+        let base = fogUWBLocked ? 18 : 36
+        let extra = Int((fogDensity * Float(maxFogVoxels - base)).rounded())
+        return min(max(base + extra, 12), maxFogVoxels)
+    }
+
+    private func fogUIColor() -> UIColor {
+        UIColor(hue: CGFloat(fogHue), saturation: 0.82, brightness: 1.0, alpha: 1)
+    }
+
+    /// Low-opacity unlit so the fog reads through walls without hiding the mesh.
+    /// Scene-understanding occlusion stays off, so these voxels remain visible through real walls.
+    private func fogMaterial(color: UIColor, alpha: Float) -> UnlitMaterial {
+        let a = min(max(alpha, 0.04), 0.85)
+        var mat = UnlitMaterial(color: color.withAlphaComponent(CGFloat(a)))
+        mat.blending = .transparent(opacity: .init(floatLiteral: a))
+        return mat
     }
 
     // MARK: - BLE 3D markers
